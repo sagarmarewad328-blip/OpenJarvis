@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any, Dict, List
 
 import httpx
@@ -23,6 +23,11 @@ from openjarvis.engine._http_async import (
     AsyncHTTPEngineMixin,
 )
 from openjarvis.engine._stubs import StreamChunk
+from openjarvis.engine.model_management import (
+    ModelPullProgress,
+    ModelPullProvider,
+    ModelPullProviderError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +109,7 @@ def _ollama_request_options(
 
 
 @EngineRegistry.register("ollama")
-class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
+class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine, ModelPullProvider):
     """Ollama backend via its native HTTP API."""
 
     engine_id = "ollama"
@@ -545,6 +550,81 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         except Exception as exc:
             logger.debug("Ollama health check failed at %s: %s", self._host, exc)
             return False
+
+    async def pull_model(
+        self,
+        model: str,
+        on_progress: Callable[[ModelPullProgress], None],
+    ) -> None:
+        """Pull a model from Ollama and report validated byte progress."""
+        completed_successfully = False
+        client = self._get_async_client()
+
+        try:
+            async with client.stream(
+                "POST",
+                "/api/pull",
+                json={"model": model, "stream": True},
+            ) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.strip():
+                        continue
+                    if len(line.encode("utf-8")) > 64 * 1024:
+                        raise ModelPullProviderError("ollama_protocol_error")
+                    try:
+                        event = json.loads(line)
+                    except (json.JSONDecodeError, TypeError):
+                        raise ModelPullProviderError("ollama_protocol_error") from None
+
+                    if not isinstance(event, dict):
+                        raise ModelPullProviderError("ollama_protocol_error")
+                    if "error" in event:
+                        raise ModelPullProviderError("ollama_error")
+
+                    status = event.get("status")
+                    if not isinstance(status, str):
+                        raise ModelPullProviderError("ollama_protocol_error")
+
+                    has_total = "total" in event
+                    has_completed = "completed" in event
+                    if has_total != has_completed:
+                        raise ModelPullProviderError("ollama_protocol_error")
+                    if has_total:
+                        total = event["total"]
+                        completed = event["completed"]
+                        if (
+                            isinstance(total, bool)
+                            or not isinstance(total, int)
+                            or isinstance(completed, bool)
+                            or not isinstance(completed, int)
+                            or total < 0
+                            or completed < 0
+                            or completed > total
+                        ):
+                            raise ModelPullProviderError("ollama_protocol_error")
+                        on_progress(
+                            ModelPullProgress(
+                                completed_bytes=completed,
+                                total_bytes=total,
+                            )
+                        )
+
+                    if status == "success":
+                        completed_successfully = True
+        except ModelPullProviderError:
+            raise
+        except httpx.TimeoutException:
+            raise ModelPullProviderError("ollama_timeout") from None
+        except httpx.HTTPStatusError:
+            raise ModelPullProviderError("ollama_http_error") from None
+        except (httpx.DecodingError, UnicodeDecodeError):
+            raise ModelPullProviderError("ollama_protocol_error") from None
+        except httpx.RequestError:
+            raise ModelPullProviderError("ollama_unreachable") from None
+
+        if not completed_successfully:
+            raise ModelPullProviderError("ollama_incomplete_stream")
 
     def close(self) -> None:
         self._client.close()

@@ -706,6 +706,7 @@ class TestExecuteWithUrl:
 
         import openjarvis.tools.web_search as _ws
 
+        monkeypatch.delenv("YOUDOTCOM_API_KEY", raising=False)
         requests = []
 
         def handler(request):
@@ -751,6 +752,7 @@ class TestExecuteWithUrl:
 
         import openjarvis.tools.web_search as _ws
 
+        monkeypatch.delenv("YOUDOTCOM_API_KEY", raising=False)
         requests = []
 
         def handler(request):

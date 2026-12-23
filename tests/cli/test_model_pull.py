@@ -52,8 +52,15 @@ class TestOllamaPull:
         mock_resp.__enter__ = mock.MagicMock(return_value=mock_resp)
         mock_resp.__exit__ = mock.MagicMock(return_value=False)
 
-        with mock.patch("httpx.stream", return_value=mock_resp):
+        with mock.patch("httpx.stream", return_value=mock_resp) as mock_stream:
             result = ollama_pull("http://localhost:11434", "qwen3.5:2b", console)
+
+        mock_stream.assert_called_once_with(
+            "POST",
+            "http://localhost:11434/api/pull",
+            json={"model": "qwen3.5:2b", "stream": True},
+            timeout=600.0,
+        )
         assert result is True
 
     def test_ollama_pull_connect_error(self) -> None:

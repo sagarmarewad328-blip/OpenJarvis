@@ -16,6 +16,9 @@ from fastapi.responses import StreamingResponse
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message, Role, ToolCall
 from openjarvis.server.model_capabilities import is_embed_only_model
+from openjarvis.server.model_pull_manager import (
+    ModelPullUnavailableError,
+)
 from openjarvis.server.models import (
     ChatCompletionChunk,
     ChatCompletionRequest,
@@ -26,6 +29,8 @@ from openjarvis.server.models import (
     DeltaMessage,
     ModelListResponse,
     ModelObject,
+    ModelPullJobResponse,
+    ModelPullRequest,
     StreamChoice,
     UsageInfo,
 )
@@ -1147,42 +1152,34 @@ async def list_models(request: Request) -> ModelListResponse:
     )
 
 
-@router.post("/v1/models/pull")
-async def pull_model(request: Request):
-    """Pull / download a model from the Ollama registry."""
-    body = await request.json()
-    model_name = body.get("model", "").strip()
-    if not model_name:
-        raise HTTPException(status_code=400, detail="'model' field is required")
-
-    engine = request.app.state.engine
-    engine_name = getattr(request.app.state, "engine_name", "")
-    # Only Ollama supports pulling
-    if engine_name != "ollama" and getattr(engine, "engine_id", "") != "ollama":
-        raise HTTPException(
-            status_code=501,
-            detail="Model pulling is only supported with the Ollama engine",
-        )
-
-    import httpx as _httpx
-
-    host = getattr(engine, "_host", "http://localhost:11434")
+@router.post(
+    "/v1/models/pull",
+    response_model=ModelPullJobResponse,
+    status_code=202,
+)
+async def pull_model(payload: ModelPullRequest, request: Request):
+    """Queue a model pull and return its initial job snapshot."""
     try:
-        async with _httpx.AsyncClient(base_url=host, timeout=600.0) as client:
-            resp = await client.post(
-                "/api/pull",
-                json={"name": model_name, "stream": False},
-            )
-        resp.raise_for_status()
-    except (_httpx.ConnectError, _httpx.TimeoutException) as exc:
-        raise HTTPException(status_code=502, detail=f"Ollama unreachable: {exc}")
-    except _httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=exc.response.status_code,
-            detail=f"Ollama error: {exc.response.text[:300]}",
-        )
+        job = await request.app.state.model_pull_manager.start(payload.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ModelPullUnavailableError as exc:
+        raise HTTPException(status_code=503, detail="Model pulling is unavailable") from exc
 
-    return {"status": "ok", "model": model_name}
+    return ModelPullJobResponse(**job.to_dict())
+
+
+@router.get(
+    "/v1/models/pull/{job_id}",
+    response_model=ModelPullJobResponse,
+)
+async def get_model_pull_job(job_id: str, request: Request):
+    """Return the current snapshot for a model-pull job."""
+    job = await request.app.state.model_pull_manager.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Model-pull job not found")
+
+    return ModelPullJobResponse(**job.to_dict())
 
 
 @router.delete("/v1/models/{model_name:path}")

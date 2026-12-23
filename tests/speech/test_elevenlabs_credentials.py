@@ -96,10 +96,21 @@ def test_request_errors_do_not_reveal_keys(monkeypatch, caplog, operation, error
 
 
 @pytest.mark.parametrize("operation", ["synthesize", "available_voices"])
-def test_status_errors_keep_status_without_provider_body(monkeypatch, operation):
+def test_status_errors_include_sanitized_provider_body(monkeypatch, operation):
     response = httpx.Response(
-        401,
-        text=f"echoed credential {_KEY}",
+        400,
+        json={
+            "detail": {
+                "type": "authentication_error",
+                "code": "invalid_api_key",
+                "message": f"API key ID used as API key: {_KEY}",
+                "status": "api_key_id_used_as_api_key",
+                "request_id": "request-123",
+                "param": "api_key",
+                "docs_url": "https://elevenlabs.io/docs/api-reference/authentication",
+                "untrusted_field": _KEY,
+            }
+        },
         request=httpx.Request("POST", "https://api.elevenlabs.io/v1/" + _KEY),
     )
     monkeypatch.setattr(
@@ -108,12 +119,28 @@ def test_status_errors_keep_status_without_provider_body(monkeypatch, operation)
         Mock(return_value=response),
     )
     backend = ElevenLabsTTSBackend(api_key=_KEY)
-    with pytest.raises(RuntimeError, match="HTTP 401") as caught:
+    with pytest.raises(RuntimeError, match="HTTP 400") as caught:
         if operation == "synthesize":
             backend.synthesize("hello")
         else:
             backend.available_voices()
-    assert _KEY not in "".join(traceback.format_exception(caught.value))
+    error = "".join(traceback.format_exception(caught.value))
+    assert "invalid_api_key" in error
+    assert "api_key_id_used_as_api_key" in error
+    assert "API key ID used as API key" in error
+    assert "request-123" in error
+    assert "untrusted_field" not in error
+    assert _KEY not in error
+
+
+def test_api_key_id_is_rejected_without_provider_request(monkeypatch):
+    post = Mock()
+    monkeypatch.setattr(elevenlabs_tts.httpx, "post", post)
+
+    with pytest.raises(RuntimeError, match="API key IDs are not valid credentials"):
+        ElevenLabsTTSBackend(api_key="key-id-not-secret").synthesize("hello")
+
+    post.assert_not_called()
 
 
 def test_invalid_voice_response_hides_provider_diagnostics(monkeypatch):

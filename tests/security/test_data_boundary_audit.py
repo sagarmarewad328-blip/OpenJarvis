@@ -224,7 +224,8 @@ def test_memory_plus_cloud_provider_is_fail(tmp_path):
     "model",
     ["deepseek-r1:7b", "google/gemma-3-4b-it", "openai/gpt-oss-20b"],
 )
-def test_local_engine_vendor_model_names_are_not_cloud(tmp_path, model):
+def test_local_engine_vendor_model_names_are_not_cloud(tmp_path, model, monkeypatch):
+    _clear_cloud_api_env(monkeypatch)
     config = _low_noise_config()
     config.engine.default = "ollama"
     config.intelligence.default_model = model
@@ -796,9 +797,12 @@ def test_registered_connector_tools_warn_without_channel_or_digest_automation(
 
 
 @pytest.mark.parametrize("tool_name", sorted(EXPECTED_WEATHER_TOOLS))
-def test_weather_tool_produces_outbound_warn(tmp_path, tool_name):
+def test_weather_tool_produces_outbound_warn(tmp_path, tool_name, monkeypatch):
+    _clear_cloud_api_env(monkeypatch)
     config = _low_noise_config()
     config.tools.enabled = tool_name
+    secret = "test-only-weather-key"
+    monkeypatch.setenv("OPENWEATHERMAP_API_KEY", secret)
 
     report = build_data_boundary_report(config, tmp_path)
     payload = report.to_dict(show_paths=True)
@@ -808,7 +812,8 @@ def test_weather_tool_produces_outbound_warn(tmp_path, tool_name):
     assert finding.status == "warn"
     assert tool_name in finding.evidence
     assert "location query" in finding.potential_data_path
-    assert "OPENWEATHERMAP_API_KEY" not in str(payload)
+    assert "OPENWEATHERMAP_API_KEY is set" in str(payload)
+    assert secret not in str(payload)
 
 
 def test_market_data_tool_produces_outbound_warn(tmp_path):

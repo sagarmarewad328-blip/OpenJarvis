@@ -8,10 +8,13 @@ import pathlib
 import threading
 import time
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from openjarvis.engine.model_management import ModelPullProvider
 from openjarvis.server.analytics_routes import (
     configure_analytics,
     stop_analytics,
@@ -24,6 +27,7 @@ from openjarvis.server.comparison import comparison_router
 from openjarvis.server.connectors_router import create_connectors_router
 from openjarvis.server.dashboard import dashboard_router
 from openjarvis.server.digest_routes import create_digest_router
+from openjarvis.server.model_pull_manager import ModelPullManager
 from openjarvis.server.research_router import router as research_router
 from openjarvis.server.routes import router
 from openjarvis.server.upload_router import router as upload_router
@@ -177,6 +181,7 @@ def create_app(
     capability_policy=None,
     rate_limiter=None,
     audit_logger=None,
+    model_pull_provider: ModelPullProvider | None = None,
     api_key: str = "",
     webhook_config: dict | None = None,
     cors_origins: list[str] | None = None,
@@ -252,6 +257,19 @@ def create_app(
         version="0.1.0",
     )
 
+    @app.exception_handler(RequestValidationError)
+    async def _handle_request_validation_error(
+        request: Request, exc: RequestValidationError
+    ):
+        # The model-pull contract uses 400 for malformed request bodies while
+        # retaining the formal Pydantic request schema and OpenAPI metadata.
+        if request.method == "POST" and request.url.path == "/v1/models/pull":
+            return JSONResponse(
+                {"detail": "Invalid model-pull request body"},
+                status_code=400,
+            )
+        return await request_validation_exception_handler(request, exc)
+
     from fastapi.middleware.cors import CORSMiddleware
 
     # Allow deployments to pin the exact browser origins via
@@ -299,6 +317,7 @@ def create_app(
     app.state.speech_backend = speech_backend
     app.state.agent_manager = agent_manager
     app.state.agent_scheduler = agent_scheduler
+    app.state.model_pull_manager = ModelPullManager(model_pull_provider)
     # Security primitives for the managed-agent HTTP/SSE routes
     # (agent_manager_routes.py). Previously never passed here at all, so
     # every managed agent reached over the network ran with no RBAC gate,
@@ -320,6 +339,8 @@ def create_app(
 
     @app.on_event("shutdown")
     async def _shutdown_managed_runtime() -> None:
+        await app.state.model_pull_manager.shutdown()
+
         # Quiesce every producer before touching the shared MCP pool. Route
         # workers are registered under this lock, so none can slip in after
         # the snapshot. The scheduler has a two-phase stop because closing an

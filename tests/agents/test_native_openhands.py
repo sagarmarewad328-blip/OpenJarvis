@@ -550,6 +550,7 @@ class TestUrlExpansion:
     def test_url_detected_returns_true(self, monkeypatch):
         import httpx
 
+        monkeypatch.delenv("YOUDOTCOM_API_KEY", raising=False)
         mock_resp = MagicMock()
         mock_resp.text = "<html><body>Page content</body></html>"
         mock_resp.headers = {"content-type": "text/html"}
@@ -565,6 +566,7 @@ class TestUrlExpansion:
     def test_url_expansion_failure_returns_false(self, monkeypatch):
         import httpx
 
+        monkeypatch.delenv("YOUDOTCOM_API_KEY", raising=False)
         monkeypatch.setattr(
             httpx.Client,
             "get",

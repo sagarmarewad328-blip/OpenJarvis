@@ -7,6 +7,7 @@ Requires ELEVENLABS_API_KEY environment variable or config.
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import wave
@@ -34,6 +35,41 @@ _OUTPUT_FORMATS = {
     "wav": f"pcm_{_PCM_SAMPLE_RATE}",  # wrapped in a WAV header locally
 }
 _ResponseT = TypeVar("_ResponseT")
+_PROVIDER_ERROR_FIELDS = (
+    "type",
+    "code",
+    "message",
+    "status",
+    "request_id",
+    "param",
+    "docs_url",
+)
+
+
+def _sanitized_provider_error(response: httpx.Response, api_key: str) -> str:
+    """Extract a small allowlist of provider error fields without secrets."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return "provider returned a non-JSON error body"
+
+    if not isinstance(payload, dict):
+        return "provider returned an unrecognized error body"
+    detail = payload.get("detail", payload.get("error", payload))
+    if not isinstance(detail, dict):
+        return "provider returned an unrecognized error body"
+
+    fields = {
+        name: value.replace(api_key, "<redacted>")
+        for name in _PROVIDER_ERROR_FIELDS
+        if isinstance((value := detail.get(name)), str)
+    }
+    if not fields:
+        return "provider returned an unrecognized error body"
+
+    body = json.dumps(fields, ensure_ascii=True)
+    body = re.sub(r"\bsk_[A-Za-z0-9_-]{20,}\b", "<redacted>", body)
+    return body[:1200]
 
 
 def _normalize_api_key(value: str) -> str:
@@ -55,6 +91,11 @@ def _request(
     key = _normalize_api_key(api_key)
     if not key:
         raise RuntimeError("ELEVENLABS_API_KEY not set")
+    if not key.startswith("sk_"):
+        raise RuntimeError(
+            "ELEVENLABS_API_KEY must be a secret API key starting with 'sk_'; "
+            "API key IDs are not valid credentials"
+        )
     try:
         response = request(
             f"{_ELEVENLABS_API_BASE}{path}",
@@ -67,7 +108,9 @@ def _request(
         return read_response(response)
     except httpx.HTTPStatusError as exc:
         raise RuntimeError(
-            f"ElevenLabs request failed (HTTP {exc.response.status_code})"
+            "ElevenLabs request failed "
+            f"(HTTP {exc.response.status_code}): "
+            f"{_sanitized_provider_error(exc.response, key)}"
         ) from None
     except Exception as exc:
         # Preserve the error category, never its message, headers, URL, or body.
@@ -191,4 +234,4 @@ class ElevenLabsTTSBackend(TTSBackend):
         )
 
     def health(self) -> bool:
-        return bool(self._api_key)
+        return self._api_key.startswith("sk_")

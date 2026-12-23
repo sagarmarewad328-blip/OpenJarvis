@@ -19,6 +19,7 @@ from openjarvis.engine import (
     discover_models,
     get_engine,
 )
+from openjarvis.engine.model_management import ModelPullProvider
 from openjarvis.intelligence import (
     merge_discovered_models,
     register_builtin_models,
@@ -203,6 +204,7 @@ def serve(
         sys.exit(1)
 
     engine_name, engine = resolved
+    model_pull_provider = engine if isinstance(engine, ModelPullProvider) else None
 
     # Apply security guardrails
     from openjarvis.security import setup_security
@@ -259,6 +261,16 @@ def serve(
 
     # Discover models
     all_engines = discover_engines(config)
+    if model_pull_provider is None:
+        model_pull_provider = next(
+            (
+                discovered_engine
+                for discovered_name, discovered_engine in all_engines
+                if discovered_name == "ollama"
+                and isinstance(discovered_engine, ModelPullProvider)
+            ),
+            None,
+        )
     all_models = discover_models(all_engines)
     for ek, model_ids in all_models.items():
         merge_discovered_models(ek, model_ids)
@@ -768,6 +780,7 @@ def serve(
         capability_policy=sec.capability_policy,
         rate_limiter=sec.rate_limiter,
         audit_logger=sec.audit_logger,
+        model_pull_provider=model_pull_provider,
         api_key=api_key,
         webhook_config=webhook_config,
         cors_origins=cors_origins,

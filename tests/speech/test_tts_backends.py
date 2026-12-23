@@ -760,7 +760,8 @@ def test_elevenlabs_health_requires_key(monkeypatch):
 
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
     assert ElevenLabsTTSBackend().health() is False
-    assert ElevenLabsTTSBackend(api_key="fake-key").health() is True
+    assert ElevenLabsTTSBackend(api_key="key-id").health() is False
+    assert ElevenLabsTTSBackend(api_key="sk_fake-key").health() is True
 
 
 def test_elevenlabs_synthesize_mp3():
@@ -842,10 +843,14 @@ def test_elevenlabs_speed_is_clamped():
 
     with patch("openjarvis.speech.elevenlabs_tts.httpx.post") as post:
         post.return_value.content = b"audio"
-        _elevenlabs_synthesize("key", "Hello", voice_id="v", speed=2.0)
-        _elevenlabs_synthesize("key", "Hello", voice_id="v", speed=1.0)
+        _elevenlabs_synthesize("sk_test_key", "Hello", voice_id="v", speed=2.0)
+        _elevenlabs_synthesize("sk_test_key", "Hello", voice_id="v", speed=1.0)
 
     fast, normal = post.call_args_list
+    assert fast.args[0] == "https://api.elevenlabs.io/v1/text-to-speech/v"
+    assert fast.kwargs["params"] == {"output_format": "mp3_44100_128"}
+    assert fast.kwargs["json"]["text"] == "Hello"
+    assert fast.kwargs["json"]["model_id"] == "eleven_multilingual_v2"
     assert fast.kwargs["json"]["voice_settings"] == {"speed": 1.2}
     assert "voice_settings" not in normal.kwargs["json"]
 

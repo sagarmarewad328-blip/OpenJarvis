@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import httpx
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +13,7 @@ fastapi = pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from openjarvis.server.app import create_app  # noqa: E402
+from openjarvis.engine.model_management import ModelPullProgress  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -44,8 +47,34 @@ def _make_ollama_engine(models=None):
     return engine
 
 
-def _app(engine, engine_name="mock"):
-    return create_app(engine, "test-model", engine_name=engine_name)
+class ImmediatePullProvider:
+    async def pull_model(self, model, on_progress) -> None:
+        on_progress(ModelPullProgress(completed_bytes=100, total_bytes=100))
+
+
+class BlockingPullProvider:
+    def __init__(self) -> None:
+        import threading
+
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    async def pull_model(self, model, on_progress) -> None:
+        self.started.set()
+        import asyncio
+
+        while not self.release.is_set():
+            await asyncio.sleep(0.01)
+
+
+def _app(engine, engine_name="mock", provider=None, api_key=""):
+    return create_app(
+        engine,
+        "test-model",
+        engine_name=engine_name,
+        model_pull_provider=provider,
+        api_key=api_key,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -56,53 +85,187 @@ def _app(engine, engine_name="mock"):
 class TestModelPull:
     def test_pull_requires_model_field(self):
         engine = _make_ollama_engine()
-        client = TestClient(_app(engine, engine_name="ollama"))
+        client = TestClient(
+            _app(engine, engine_name="ollama", provider=ImmediatePullProvider())
+        )
         resp = client.post("/v1/models/pull", json={})
         assert resp.status_code == 400
-        assert "model" in resp.json()["detail"].lower()
 
-    def test_pull_rejects_non_ollama_engine(self):
-        engine = _make_engine(engine_id="vllm")
-        client = TestClient(_app(engine, engine_name="vllm"))
-        resp = client.post("/v1/models/pull", json={"model": "foo"})
-        assert resp.status_code == 501
+    @pytest.mark.parametrize(
+        "body",
+        [
+            [],
+            {"model": None},
+            {"model": 123},
+            {"model": "   "},
+        ],
+    )
+    def test_pull_rejects_invalid_model_bodies_with_400(self, body):
+        client = TestClient(
+            _app(_make_ollama_engine(), provider=ImmediatePullProvider())
+        )
+        resp = client.post("/v1/models/pull", json=body)
+        assert resp.status_code == 400
+
+    def test_pull_rejects_null_json_with_400(self):
+        client = TestClient(
+            _app(_make_ollama_engine(), provider=ImmediatePullProvider())
+        )
+        resp = client.post(
+            "/v1/models/pull",
+            content="null",
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 400
+
+    def test_pull_rejects_invalid_json_with_400(self):
+        client = TestClient(
+            _app(_make_ollama_engine(), provider=ImmediatePullProvider())
+        )
+        resp = client.post(
+            "/v1/models/pull",
+            content="{",
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 400
+
+    def test_pull_returns_503_when_provider_is_unavailable(self):
+        client = TestClient(_app(_make_engine()))
+        resp = client.post("/v1/models/pull", json={"model": "qwen3.5:4b"})
+        assert resp.status_code == 503
 
     def test_pull_success(self):
         engine = _make_ollama_engine()
-        client = TestClient(_app(engine, engine_name="ollama"))
+        client = TestClient(
+            _app(engine, engine_name="ollama", provider=ImmediatePullProvider())
+        )
+        resp = client.post("/v1/models/pull", json={"model": "qwen3.5:4b"})
 
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.raise_for_status = MagicMock()
-
-        with patch("httpx.AsyncClient") as MockClient:
-            instance = MockClient.return_value.__aenter__.return_value
-            instance.post = AsyncMock(return_value=mock_resp)
-
-            resp = client.post("/v1/models/pull", json={"model": "qwen3.5:4b"})
-
-        assert resp.status_code == 200
+        assert resp.status_code == 202
         data = resp.json()
-        assert data["status"] == "ok"
+        assert len(data["job_id"]) == 32
+        assert data["status"] in {"queued", "running", "completed"}
         assert data["model"] == "qwen3.5:4b"
-        instance.post.assert_awaited_once_with(
-            "/api/pull",
-            json={"name": "qwen3.5:4b", "stream": False},
+        assert set(data) == {
+            "job_id",
+            "model",
+            "status",
+            "completed_bytes",
+            "total_bytes",
+            "percent",
+            "error_code",
+            "error_message",
+        }
+
+    def test_pull_rejects_unsupported_model(self):
+        client = TestClient(
+            _app(_make_ollama_engine(), provider=ImmediatePullProvider())
+        )
+        resp = client.post("/v1/models/pull", json={"model": "unsupported:model"})
+        assert resp.status_code == 400
+
+    def test_pull_status_and_duplicate_active_job(self):
+        provider = BlockingPullProvider()
+        app = _app(_make_ollama_engine(), provider=provider)
+
+        with TestClient(app) as client:
+            try:
+                first = client.post(
+                    "/v1/models/pull", json={"model": "qwen3.5:4b"}
+                )
+                assert first.status_code == 202
+                first_job = first.json()
+                assert provider.started.wait(timeout=2)
+
+                duplicate = client.post(
+                    "/v1/models/pull", json={"model": "qwen3.5:4b"}
+                )
+                assert duplicate.status_code == 202
+                assert duplicate.json()["job_id"] == first_job["job_id"]
+
+                status = client.get(f"/v1/models/pull/{first_job['job_id']}")
+                assert status.status_code == 200
+                assert status.json()["status"] == "running"
+
+                unknown = client.get("/v1/models/pull/does-not-exist")
+                assert unknown.status_code == 404
+            finally:
+                provider.release.set()
+
+    def test_simultaneous_duplicate_posts_share_one_job(self):
+        provider = BlockingPullProvider()
+        app = _app(_make_ollama_engine(), provider=provider)
+
+        async def run() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client:
+                responses = await asyncio.gather(
+                    client.post("/v1/models/pull", json={"model": "qwen3.5:4b"}),
+                    client.post("/v1/models/pull", json={"model": "qwen3.5:4b"}),
+                )
+
+            assert [response.status_code for response in responses] == [202, 202]
+            assert responses[0].json()["job_id"] == responses[1].json()["job_id"]
+            provider.release.set()
+            await app.state.model_pull_manager.shutdown()
+
+        asyncio.run(run())
+
+    def test_model_pull_endpoints_require_authentication_when_configured(self):
+        app = _app(_make_ollama_engine(), provider=ImmediatePullProvider(), api_key="key")
+        client = TestClient(app)
+
+        post = client.post("/v1/models/pull", json={"model": "qwen3.5:4b"})
+        get = client.get("/v1/models/pull/unknown")
+
+        assert post.status_code == 401
+        assert get.status_code == 401
+
+    def test_model_pull_endpoints_accept_valid_authentication(self):
+        app = _app(_make_ollama_engine(), provider=ImmediatePullProvider(), api_key="key")
+        client = TestClient(app)
+        headers = {"Authorization": "Bearer key"}
+
+        post = client.post(
+            "/v1/models/pull",
+            json={"model": "qwen3.5:4b"},
+            headers=headers,
+        )
+        get = client.get(
+            f"/v1/models/pull/{post.json()['job_id']}",
+            headers=headers,
         )
 
-    def test_pull_ollama_unreachable(self):
-        engine = _make_ollama_engine()
-        client = TestClient(_app(engine, engine_name="ollama"))
+        assert post.status_code == 202
+        assert get.status_code == 200
 
-        import httpx
+    def test_pull_openapi_schema_is_flat_and_explicit(self):
+        client = TestClient(_app(_make_engine(), provider=ImmediatePullProvider()))
+        schema = client.get("/openapi.json").json()
+        post = schema["paths"]["/v1/models/pull"]["post"]
+        get = schema["paths"]["/v1/models/pull/{job_id}"]["get"]
 
-        with patch("httpx.AsyncClient") as MockClient:
-            instance = MockClient.return_value.__aenter__.return_value
-            instance.post = AsyncMock(side_effect=httpx.ConnectError("refused"))
+        assert post["requestBody"]["content"]["application/json"]["schema"]
+        assert post["responses"]["202"]["content"]["application/json"]["schema"]
+        assert get["responses"]["200"]["content"]["application/json"]["schema"]
 
-            resp = client.post("/v1/models/pull", json={"model": "foo"})
+    def test_full_fastapi_lifespan_shutdown_finalizes_active_job(self):
+        provider = BlockingPullProvider()
+        app = _app(_make_ollama_engine(), provider=provider)
 
-        assert resp.status_code == 502
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/models/pull",
+                json={"model": "qwen3.5:4b"},
+            )
+            job_id = response.json()["job_id"]
+            assert provider.started.wait(timeout=2)
+
+        job = app.state.model_pull_manager._jobs[job_id]
+        assert job.status.value == "failed"
+        assert job.error_code == "job_interrupted"
 
 
 # ---------------------------------------------------------------------------

@@ -160,7 +160,7 @@ def ollama_pull(host: str, model_name: str, console: Console) -> bool:
         with httpx.stream(
             "POST",
             f"{host}/api/pull",
-            json={"name": model_name, "stream": True},
+            json={"model": model_name, "stream": True},
             timeout=600.0,
         ) as resp:
             resp.raise_for_status()

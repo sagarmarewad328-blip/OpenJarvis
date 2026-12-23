@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -28,6 +28,12 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int = 1024
     stream: bool = False
     tools: Optional[List[Dict[str, Any]]] = None
+
+
+class ModelPullRequest(BaseModel):
+    """Request body for an allowlisted asynchronous model pull."""
+
+    model: str
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +124,19 @@ class ModelListResponse(BaseModel):
     data: List[ModelObject] = Field(default_factory=list)
 
 
+class ModelPullJobResponse(BaseModel):
+    """Direct, flat snapshot returned by model-pull API endpoints."""
+
+    job_id: str
+    model: str
+    status: Literal["queued", "running", "completed", "failed"]
+    completed_bytes: int = 0
+    total_bytes: int | None = None
+    percent: int | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
 __all__ = [
     "ChatCompletionChunk",
     "ChatCompletionRequest",
@@ -129,6 +148,8 @@ __all__ = [
     "DeltaMessage",
     "ModelListResponse",
     "ModelObject",
+    "ModelPullJobResponse",
+    "ModelPullRequest",
     "StreamChoice",
     "UsageInfo",
 ]
