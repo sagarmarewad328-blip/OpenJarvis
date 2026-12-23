@@ -245,6 +245,31 @@ def test_manager_normalizes_success_progress_to_100_percent() -> None:
     asyncio.run(run())
 
 
+def test_manager_completes_aggregated_multi_layer_pull() -> None:
+    async def run() -> None:
+        class MultiLayerProvider:
+            async def pull_model(self, model, on_progress) -> None:
+                on_progress(ModelPullProgress(completed_bytes=100, total_bytes=100))
+                on_progress(ModelPullProgress(completed_bytes=100, total_bytes=140))
+                on_progress(ModelPullProgress(completed_bytes=140, total_bytes=140))
+
+        manager = ModelPullManager(MultiLayerProvider())
+        job = await manager.start("qwen3.5:4b")
+        for _ in range(100):
+            completed = await manager.get_job(job.id)
+            if completed is not None and completed.status is ModelPullStatus.COMPLETED:
+                break
+            await asyncio.sleep(0)
+
+        assert completed is not None
+        assert completed.status is ModelPullStatus.COMPLETED
+        assert completed.completed_bytes == 140
+        assert completed.total_bytes == 140
+        assert completed.percent == 100
+
+    asyncio.run(run())
+
+
 def test_manager_documents_provider_callback_event_loop_requirement() -> None:
     from openjarvis.engine.model_management import ModelPullProvider
 

@@ -558,6 +558,8 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine, ModelPullProvider):
     ) -> None:
         """Pull a model from Ollama and report validated byte progress."""
         completed_successfully = False
+        layer_totals: dict[str, int] = {}
+        layer_completed: dict[str, int] = {}
         client = self._get_async_client()
 
         try:
@@ -588,25 +590,43 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine, ModelPullProvider):
 
                     has_total = "total" in event
                     has_completed = "completed" in event
-                    if has_total != has_completed:
+                    if has_completed and not has_total:
                         raise ModelPullProviderError("ollama_protocol_error")
                     if has_total:
                         total = event["total"]
-                        completed = event["completed"]
                         if (
                             isinstance(total, bool)
                             or not isinstance(total, int)
-                            or isinstance(completed, bool)
-                            or not isinstance(completed, int)
                             or total < 0
-                            or completed < 0
-                            or completed > total
                         ):
                             raise ModelPullProviderError("ollama_protocol_error")
+
+                        digest = event.get("digest", "__default__")
+                        if not isinstance(digest, str) or not digest:
+                            raise ModelPullProviderError("ollama_protocol_error")
+                        previous_total = layer_totals.get(digest)
+                        if previous_total is not None and total != previous_total:
+                            raise ModelPullProviderError("ollama_protocol_error")
+                        layer_totals[digest] = total
+
+                        if has_completed:
+                            completed = event["completed"]
+                            if (
+                                isinstance(completed, bool)
+                                or not isinstance(completed, int)
+                                or completed < 0
+                                or completed > total
+                            ):
+                                raise ModelPullProviderError("ollama_protocol_error")
+                            previous_completed = layer_completed.get(digest, 0)
+                            if completed < previous_completed:
+                                raise ModelPullProviderError("ollama_protocol_error")
+                            layer_completed[digest] = completed
+
                         on_progress(
                             ModelPullProgress(
-                                completed_bytes=completed,
-                                total_bytes=total,
+                                completed_bytes=sum(layer_completed.values()),
+                                total_bytes=sum(layer_totals.values()),
                             )
                         )
 

@@ -209,7 +209,7 @@ class ModelPullManager:
             ModelPullStatus.RUNNING,
         }:
             return
-        if job.total_bytes is not None and total is not None and total != job.total_bytes:
+        if job.total_bytes is not None and total is not None and total < job.total_bytes:
             raise ModelPullProviderError("invalid_progress")
         if completed < job.completed_bytes:
             raise ModelPullProviderError("invalid_progress")

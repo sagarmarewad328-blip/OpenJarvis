@@ -43,7 +43,8 @@ def _run_pull(
 
 def test_ollama_pull_sends_documented_streaming_payload_and_reports_progress() -> None:
     payload = (
-        b'{"status":"downloading","total":100,"completed":25}\n{"status":"success"}\n'
+        b'{"status":"downloading","digest":"sha256:a","total":100,"completed":25}\n'
+        b'{"status":"success"}\n'
     )
     engine, progress, request = _run_pull(payload)
     try:
@@ -64,7 +65,7 @@ def test_ollama_pull_sends_documented_streaming_payload_and_reports_progress() -
     ("payload", "expected_code"),
     [
         (b"not-json\n", "ollama_protocol_error"),
-        (b'{"status":"downloading","total":10}\n', "ollama_protocol_error"),
+        (b'{"status":"downloading","completed":10}\n', "ollama_protocol_error"),
         (b'{"error":"private provider response"}\n', "ollama_error"),
         (b'{"status":"downloading"}\n', "ollama_incomplete_stream"),
     ],
@@ -86,6 +87,45 @@ def test_ollama_pull_rejects_bad_or_incomplete_events(
             asyncio.run(engine.pull_model("qwen3.5:4b", lambda _progress: None))
         assert exc_info.value.code == expected_code
         assert "private provider response" not in str(exc_info.value)
+    finally:
+        engine.close()
+
+
+def test_ollama_pull_aggregates_multiple_digests_and_status_only_events() -> None:
+    payload = (
+        b'{"status":"pulling digest-a","digest":"sha256:a","total":100,"completed":25}\n'
+        b'{"status":"pulling digest-a","digest":"sha256:a","total":100,"completed":100}\n'
+        b'{"status":"pulling digest-b","digest":"sha256:b","total":40,"completed":0}\n'
+        b'{"status":"pulling digest-b","digest":"sha256:b","total":40,"completed":40}\n'
+        b'{"status":"verifying sha256 digest"}\n'
+        b'{"status":"writing manifest"}\n'
+        b'{"status":"removing any unused layers"}\n'
+        b'{"status":"success"}\n'
+    )
+    engine, progress, _request = _run_pull(payload)
+    try:
+        assert progress == [
+            ModelPullProgress(completed_bytes=25, total_bytes=100),
+            ModelPullProgress(completed_bytes=100, total_bytes=100),
+            ModelPullProgress(completed_bytes=100, total_bytes=140),
+            ModelPullProgress(completed_bytes=140, total_bytes=140),
+        ]
+    finally:
+        engine.close()
+
+
+def test_ollama_pull_accepts_total_before_completed() -> None:
+    payload = (
+        b'{"status":"pulling digest-a","digest":"sha256:a","total":100}\n'
+        b'{"status":"pulling digest-a","digest":"sha256:a","total":100,"completed":40}\n'
+        b'{"status":"success"}\n'
+    )
+    engine, progress, _request = _run_pull(payload)
+    try:
+        assert progress == [
+            ModelPullProgress(completed_bytes=0, total_bytes=100),
+            ModelPullProgress(completed_bytes=40, total_bytes=100),
+        ]
     finally:
         engine.close()
 
