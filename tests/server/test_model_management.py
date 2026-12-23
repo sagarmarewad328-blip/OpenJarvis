@@ -52,6 +52,20 @@ class ImmediatePullProvider:
         on_progress(ModelPullProgress(completed_bytes=100, total_bytes=100))
 
 
+class RecordingPullProvider:
+    def __init__(self, *, host: str) -> None:
+        import threading
+
+        self.host = host
+        self.models: list[str] = []
+        self.started = threading.Event()
+
+    async def pull_model(self, model, on_progress) -> None:
+        self.models.append(model)
+        self.started.set()
+        on_progress(ModelPullProgress(completed_bytes=100, total_bytes=100))
+
+
 class BlockingPullProvider:
     def __init__(self) -> None:
         import threading
@@ -75,6 +89,69 @@ def _app(engine, engine_name="mock", provider=None, api_key=""):
         model_pull_provider=provider,
         api_key=api_key,
     )
+
+
+_MODEL_MUTATIONS = (
+    ("POST", "/v1/models/pull", {"model": "qwen3.5:2b"}),
+    ("DELETE", "/v1/models/qwen3.5:2b", None),
+)
+
+
+@pytest.mark.parametrize(("method", "path", "body"), _MODEL_MUTATIONS)
+@pytest.mark.parametrize("engine_case", ["wrong-name", "wrong-key", "missing-host"])
+def test_model_management_requires_an_ollama_host(method, path, body, engine_case):
+    from openjarvis.engine.multi import MultiEngine
+
+    engine_name = "ollama"
+    if engine_case == "missing-host":
+        engine = _make_engine(engine_id="ollama")
+    else:
+        engine = _make_engine(engine_id="vllm")
+        engine._host = "http://127.0.0.1:8000"
+        if engine_case == "wrong-key":
+            engine = MultiEngine([("ollama", engine)])
+            engine_name = "multi"
+    client = TestClient(_app(engine, engine_name=engine_name))
+
+    with patch("httpx.AsyncClient") as mock_client:
+        expected_status = 503 if method == "POST" else 501
+        assert client.request(method, path, json=body).status_code == expected_status
+        mock_client.assert_not_called()
+
+
+@pytest.mark.parametrize(("method", "path", "body"), _MODEL_MUTATIONS)
+def test_wrapped_model_management_keeps_bearer_auth(method, path, body):
+    from openjarvis.engine.multi import MultiEngine
+    from openjarvis.security.guardrails import GuardrailsEngine
+
+    engine = GuardrailsEngine(MultiEngine([("ollama", _make_ollama_engine())]))
+    provider = ImmediatePullProvider() if method == "POST" else None
+    client = TestClient(
+        create_app(
+            engine,
+            "test-model",
+            api_key="fixture-key",
+            model_pull_provider=provider,
+        )
+    )
+
+    with patch("httpx.AsyncClient") as mock_client:
+        assert client.request(method, path, json=body).status_code == 401
+        invalid = client.request(
+            method, path, json=body, headers={"Authorization": "Bearer wrong-key"}
+        )
+        assert invalid.status_code == 401
+        mock_client.assert_not_called()
+
+        instance = mock_client.return_value.__aenter__.return_value
+        method_name = "post" if method == "POST" else "request"
+        setattr(instance, method_name, AsyncMock(return_value=MagicMock()))
+        allowed = client.request(
+            method, path, json=body, headers={"Authorization": "Bearer fixture-key"}
+        )
+        assert allowed.status_code == (202 if method == "POST" else 200)
+        if method == "DELETE":
+            getattr(instance, method_name).assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +344,84 @@ class TestModelPull:
         assert job.status.value == "failed"
         assert job.error_code == "job_interrupted"
 
+    def test_pull_unwraps_multi_engine_and_wrappers(self):
+        from openjarvis.core.events import EventBus
+        from openjarvis.engine.multi import MultiEngine
+        from openjarvis.security.guardrails import GuardrailsEngine
+        from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+        bus = EventBus()
+        ollama = _make_ollama_engine(models=["qwen3.5:2b"])
+        ollama._host = "http://127.0.0.1:11435"
+        nim = _make_engine(engine_id="nim", models=["meta/llama-3.1-8b"])
+        multi = MultiEngine([("ollama", InstrumentedEngine(ollama, bus)), ("nim", nim)])
+        wrapped = GuardrailsEngine(InstrumentedEngine(multi, bus))
+        provider = RecordingPullProvider(host=ollama._host)
+        client = TestClient(
+            _app(wrapped, engine_name="multi", provider=provider)
+        )
+
+        resp = client.post("/v1/models/pull", json={"model": "qwen3.5:2b"})
+
+        assert resp.status_code == 202
+        assert resp.json()["model"] == "qwen3.5:2b"
+        assert provider.started.wait(timeout=2)
+        assert provider.models == ["qwen3.5:2b"]
+        assert provider.host == "http://127.0.0.1:11435"
+
+    def test_pull_uses_custom_host_through_instrumented_engine(self):
+        from openjarvis.core.events import EventBus
+        from openjarvis.engine.ollama import OllamaEngine
+        from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+        import threading
+
+        ollama = _make_ollama_engine(models=["qwen3.5:2b"])
+        ollama._host = "http://127.0.0.1:11435"
+        wrapped = InstrumentedEngine(ollama, EventBus())
+        provider = OllamaEngine(host=ollama._host)
+        requests = []
+        request_seen = threading.Event()
+
+        def pull_handler(request):
+            requests.append(request)
+            request_seen.set()
+            return httpx.Response(
+                200,
+                content=b'{"status":"success"}\n',
+                headers={"content-type": "application/x-ndjson"},
+            )
+
+        provider._async_transport = httpx.MockTransport(pull_handler)
+        client = TestClient(
+            _app(wrapped, engine_name="ollama", provider=provider)
+        )
+
+        try:
+            resp = client.post("/v1/models/pull", json={"model": "qwen3.5:2b"})
+
+            assert resp.status_code == 202
+            assert request_seen.wait(timeout=2)
+            assert requests[0].url == httpx.URL(
+                "http://127.0.0.1:11435/api/pull"
+            )
+            assert json.loads(requests[0].content) == {
+                "model": "qwen3.5:2b",
+                "stream": True,
+            }
+        finally:
+            provider.close()
+
+    def test_pull_rejects_multi_engine_without_ollama(self):
+        from openjarvis.engine.multi import MultiEngine
+
+        vllm = _make_engine(engine_id="vllm", models=["llama"])
+        nim = _make_engine(engine_id="nim", models=["meta/llama"])
+        multi = MultiEngine([("vllm", vllm), ("nim", nim)])
+        client = TestClient(_app(multi, engine_name="multi"))
+
+        resp = client.post("/v1/models/pull", json={"model": "qwen3.5:2b"})
+        assert resp.status_code == 503
+
 
 # ---------------------------------------------------------------------------
 # Model delete endpoint
@@ -303,6 +458,101 @@ class TestModelDelete:
             "/api/delete",
             json={"name": "qwen3:0.6b"},
         )
+
+    def test_delete_unwraps_multi_engine_and_wrappers(self):
+        from openjarvis.core.events import EventBus
+        from openjarvis.engine.multi import MultiEngine
+        from openjarvis.security.guardrails import GuardrailsEngine
+        from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+        bus = EventBus()
+        ollama = _make_ollama_engine(models=["qwen3:0.6b"])
+        ollama._host = "http://127.0.0.1:11435"
+        nim = _make_engine(engine_id="nim", models=["meta/llama-3.1-8b"])
+        multi = MultiEngine([("ollama", InstrumentedEngine(ollama, bus)), ("nim", nim)])
+        wrapped = GuardrailsEngine(InstrumentedEngine(multi, bus))
+        client = TestClient(_app(wrapped, engine_name="multi"))
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("httpx.AsyncClient") as MockClient:
+            instance = MockClient.return_value.__aenter__.return_value
+            instance.request = AsyncMock(return_value=mock_resp)
+
+            resp = client.delete("/v1/models/qwen3:0.6b")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "deleted", "model": "qwen3:0.6b"}
+        MockClient.assert_called_once_with(
+            base_url="http://127.0.0.1:11435", timeout=30.0
+        )
+        instance.request.assert_awaited_once_with(
+            "DELETE",
+            "/api/delete",
+            json={"name": "qwen3:0.6b"},
+        )
+
+    def test_delete_rejects_multi_engine_without_ollama(self):
+        from openjarvis.engine.multi import MultiEngine
+
+        vllm = _make_engine(engine_id="vllm", models=["llama"])
+        nim = _make_engine(engine_id="nim", models=["meta/llama"])
+        multi = MultiEngine([("vllm", vllm), ("nim", nim)])
+        client = TestClient(_app(multi, engine_name="multi"))
+
+        resp = client.delete("/v1/models/qwen3:0.6b")
+        assert resp.status_code == 501
+
+    def test_delete_does_not_target_ollama_when_another_engine_owns_the_model(self):
+        from openjarvis.engine.multi import MultiEngine
+
+        model = "qwen3:0.6b"
+        ollama = _make_ollama_engine(models=[model])
+        vllm = _make_engine(engine_id="vllm", models=[model])
+        multi = MultiEngine([("ollama", ollama), ("vllm", vllm)])
+        assert multi.engine_key_for(model) == "vllm"
+        client = TestClient(_app(multi, engine_name="multi"))
+
+        with patch("httpx.AsyncClient") as mock_client:
+            assert client.delete(f"/v1/models/{model}").status_code == 501
+            mock_client.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("other_port", "owner_known", "expected_port"),
+        [(11435, False, None), (11434, False, 11434), (11435, True, 11435)],
+        ids=["ambiguous-hosts", "shared-host", "known-owner"],
+    )
+    def test_delete_uses_only_an_unambiguous_ollama_host(
+        self, other_port, owner_known, expected_port
+    ):
+        from openjarvis.engine.multi import MultiEngine
+
+        model = "qwen3:0.6b"
+        first = _make_ollama_engine(models=["first-model"])
+        first._host = "http://127.0.0.1:11434"
+        second = _make_ollama_engine(models=[model if owner_known else "second-model"])
+        second._host = f"http://127.0.0.1:{other_port}"
+        multi = MultiEngine([("first", first), ("second", second)])
+        client = TestClient(_app(multi, engine_name="multi"))
+
+        with patch("httpx.AsyncClient") as mock_client:
+            instance = mock_client.return_value.__aenter__.return_value
+            instance.request = AsyncMock(return_value=MagicMock())
+            response = client.delete(f"/v1/models/{model}")
+
+        if expected_port is None:
+            assert response.status_code == 501
+            mock_client.assert_not_called()
+        else:
+            assert response.status_code == 200
+            mock_client.assert_called_once_with(
+                base_url=f"http://127.0.0.1:{expected_port}", timeout=30.0
+            )
+            instance.request.assert_awaited_once_with(
+                "DELETE", "/api/delete", json={"name": model}
+            )
 
 
 # ---------------------------------------------------------------------------
