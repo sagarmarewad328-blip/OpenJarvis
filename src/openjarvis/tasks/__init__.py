@@ -29,6 +29,11 @@ from openjarvis.tasks.planner import (
     parse_planner_output,
     planner_response_format,
 )
+from openjarvis.tasks.tool_catalog import (
+    ToolCatalog,
+    ToolCatalogEntry,
+    build_tool_catalog,
+)
 
 __all__ = [
     "StepStatus",
@@ -54,4 +59,7 @@ __all__ = [
     "PlanningEnvelope",
     "parse_planner_output",
     "planner_response_format",
+    "ToolCatalog",
+    "ToolCatalogEntry",
+    "build_tool_catalog",
 ]
