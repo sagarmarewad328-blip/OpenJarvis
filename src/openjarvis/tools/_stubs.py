@@ -26,6 +26,39 @@ logger = logging.getLogger(__name__)
 _MAX_TOOL_WORKERS = 8
 _MAX_PENDING_TOOL_CALLS = 8
 _STOP_WORKER = object()
+_INTERNAL_ERROR_TOKEN = object()
+_INTERNAL_ERROR_CODES = frozenset(
+    {
+        "unknown_tool",
+        "invalid_arguments",
+        "rate_limited",
+        "security_blocked",
+        "capability_denied",
+        "taint_violation",
+        "approval_denied",
+        "capacity_exhausted",
+        "timeout",
+        "execution_error",
+    }
+)
+
+
+def _internal_error_metadata(code: str) -> Dict[str, Any]:
+    """Create an executor-owned error marker, not a tool-controlled code."""
+    if code not in _INTERNAL_ERROR_CODES:
+        raise ValueError("unknown internal tool error code")
+    return {"_openjarvis_internal_error": (_INTERNAL_ERROR_TOKEN, code)}
+
+
+def trusted_tool_error_code(result: ToolResult) -> Optional[str]:
+    """Return only error codes marked by this ToolExecutor module."""
+    marker = result.metadata.get("_openjarvis_internal_error")
+    if not isinstance(marker, tuple) or len(marker) != 2:
+        return None
+    token, code = marker
+    if token is not _INTERNAL_ERROR_TOKEN or code not in _INTERNAL_ERROR_CODES:
+        return None
+    return code
 
 
 class _BoundedToolRunner:
@@ -256,6 +289,7 @@ class ToolExecutor:
                 tool_name=tool_call.name,
                 content=f"Unknown tool: {tool_call.name}",
                 success=False,
+                metadata=_internal_error_metadata("unknown_tool"),
             )
 
         # Parse arguments
@@ -266,6 +300,7 @@ class ToolExecutor:
                 tool_name=tool_call.name,
                 content=f"Invalid arguments JSON: {exc}",
                 success=False,
+                metadata=_internal_error_metadata("invalid_arguments"),
             )
         if not isinstance(params, dict):
             return ToolResult(
@@ -275,6 +310,7 @@ class ToolExecutor:
                     f"got {type(params).__name__}."
                 ),
                 success=False,
+                metadata=_internal_error_metadata("invalid_arguments"),
             )
 
         # Rate limiting — checked before any other gate so a hammering
@@ -300,6 +336,7 @@ class ToolExecutor:
                         f" Retry after {wait_seconds:.1f}s."
                     ),
                     success=False,
+                    metadata=_internal_error_metadata("rate_limited"),
                 )
 
         # Boundary guard: scan external tool arguments
@@ -316,12 +353,14 @@ class ToolExecutor:
                             f"got {type(params).__name__}."
                         ),
                         success=False,
+                        metadata=_internal_error_metadata("invalid_arguments"),
                     )
             except Exception as exc:
                 return ToolResult(
                     tool_name=tool_call.name,
                     content=f"Security block: {exc}",
                     success=False,
+                    metadata=_internal_error_metadata("security_blocked"),
                 )
 
         # RBAC capability check.  A built-in's canonical requirements are a
@@ -360,6 +399,7 @@ class ToolExecutor:
                             f" on tool '{tool_call.name}'."
                         ),
                         success=False,
+                        metadata=_internal_error_metadata("capability_denied"),
                     )
 
         # Taint checking (sink policy). The effective taint is the union of any
@@ -390,6 +430,7 @@ class ToolExecutor:
                         tool_name=tool_call.name,
                         content=f"Taint violation: {violation}",
                         success=False,
+                        metadata=_internal_error_metadata("taint_violation"),
                     )
         except ImportError:
             pass
@@ -408,6 +449,7 @@ class ToolExecutor:
                         " callback is available."
                     ),
                     success=False,
+                    metadata=_internal_error_metadata("approval_denied"),
                 )
             prompt = f"Allow execution of tool '{tool_call.name}' with args {params}?"
             if not self._confirm_callback(prompt):
@@ -415,6 +457,7 @@ class ToolExecutor:
                     tool_name=tool_call.name,
                     content=f"Tool '{tool_call.name}' execution denied by user.",
                     success=False,
+                    metadata=_internal_error_metadata("approval_denied"),
                 )
 
         # Emit start event. ``agent`` carries the managed-agent UUID so the
@@ -445,6 +488,7 @@ class ToolExecutor:
                         "tools may still be running. Try again later."
                     ),
                     success=False,
+                    metadata=_internal_error_metadata("capacity_exhausted"),
                 )
             else:
                 result = future.result(timeout=timeout)
@@ -462,12 +506,14 @@ class ToolExecutor:
                 tool_name=tool_call.name,
                 content=(f"Tool '{tool_call.name}' timed out after {timeout:.0f}s."),
                 success=False,
+                metadata=_internal_error_metadata("timeout"),
             )
         except Exception as exc:
             result = ToolResult(
                 tool_name=tool_call.name,
                 content=f"Tool execution error: {exc}",
                 success=False,
+                metadata=_internal_error_metadata("execution_error"),
             )
         latency = time.perf_counter() - t0
         result.latency_seconds = latency

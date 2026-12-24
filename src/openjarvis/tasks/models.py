@@ -24,12 +24,19 @@ def _new_id(prefix: str) -> str:
 
 
 _SAFE_ERROR_CODE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
-_AUTHORIZATION_BEARER = re.compile(
-    r"(?i)\b(authorization\s*:\s*bearer|authorization\s*=\s*bearer)"
-    r"\s+[^\s,;]+"
+_PEM_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+_AUTHORIZATION_CREDENTIAL = re.compile(
+    r"(?i)(\"?authorization\"?\s*[:=]\s*\"?(?:bearer|basic))\s+"
+    r"(?:\[[^\]]*\]|\"[^\"]*\"|'[^']*'|[^\s,;]+)"
 )
 _ASSIGNED_SECRET = re.compile(
-    r"(?i)\b(api[_-]?key|password|passwd|pwd|secret(?:[_-]?key)?|auth_token)"
+    r"(?i)(\"?(?:api[_-]?key|password|passwd|pwd|secret(?:[_-]?key)?|"
+    r"auth[_-]?token|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|session[_-]?token|oauth[_-]?token|bearer[_-]?token|"
+    r"db[_-]?password|private[_-]?key)\"?)"
     r"\s*([=:])\s*(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s,;]+)"
 )
 
@@ -45,9 +52,10 @@ def _sanitize_text(value: str, *, limit: int = 1024) -> str:
     from openjarvis.security.credential_stripper import CredentialStripper
     from openjarvis.security.scanner import SecretScanner
 
-    sanitized = SecretScanner().redact(str(value))
+    sanitized = _PEM_PRIVATE_KEY.sub("[REDACTED:private_key]", str(value))
+    sanitized = SecretScanner().redact(sanitized)
     sanitized = CredentialStripper().strip(sanitized)
-    sanitized = _AUTHORIZATION_BEARER.sub(r"\1 [REDACTED]", sanitized)
+    sanitized = _AUTHORIZATION_CREDENTIAL.sub(r"\1 [REDACTED]", sanitized)
     sanitized = _ASSIGNED_SECRET.sub(r"\1\2[REDACTED]", sanitized)
     return sanitized[:limit]
 
@@ -94,7 +102,7 @@ class TaskStep(BaseModel):
     step_id: str = Field(default_factory=lambda: _new_id("step"), min_length=1)
     tool_name: str = Field(min_length=1, max_length=128)
     tool_arguments: Dict[str, Any] = Field(default_factory=dict)
-    depends_on: List[str] = Field(default_factory=list)
+    depends_on: Tuple[str, ...] = Field(default_factory=tuple)
     expected_outcome: str = Field(default="", max_length=4096)
     status: StepStatus = StepStatus.PENDING
     error_code: Optional[str] = Field(default=None, max_length=64)
@@ -138,7 +146,7 @@ class TaskStep(BaseModel):
 
     @field_validator("depends_on")
     @classmethod
-    def validate_dependencies(cls, value: List[str]) -> List[str]:
+    def validate_dependencies(cls, value: Tuple[str, ...]) -> Tuple[str, ...]:
         if len(value) != len(set(value)):
             raise ValueError("depends_on must not contain duplicates")
         return value
@@ -153,7 +161,9 @@ class TaskStep(BaseModel):
         self._apply_status(new_status)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Route direct status assignments through the state machine."""
+        """Protect dependency edges and route status through the state machine."""
+        if name == "depends_on" and "depends_on" in self.__dict__:
+            raise TypeError("step dependencies are immutable after validation")
         if name == "status" and "status" in self.__dict__:
             self.transition(StepStatus(value))
             return

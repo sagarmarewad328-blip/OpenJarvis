@@ -136,6 +136,12 @@ def test_task_plan_steps_cannot_be_mutated_after_validation():
     task.transition_step(first.step_id, StepStatus.SKIPPED)
     assert task.plan.steps[0].status is StepStatus.SKIPPED
 
+
+def test_step_dependencies_cannot_be_reassigned_after_validation():
+    step = TaskStep(tool_name="file_read", depends_on=["first"])
+    with pytest.raises(TypeError, match="dependencies are immutable"):
+        step.depends_on = ("second",)
+
 def test_step_cannot_run_until_dependencies_succeed_or_skip():
     first = TaskStep(step_id="first", tool_name="file_read")
     second = TaskStep(step_id="second", tool_name="file_write", depends_on=["first"])
@@ -220,6 +226,67 @@ def test_snapshot_redacts_authorization_and_assignment_credentials(text):
     assert "[token]" not in sanitized
     assert "private-value" not in sanitized
     assert "REDACTED" in sanitized
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"Authorization": "Bearer abc"}',
+        '{"authorization":"Bearer xyz"}',
+        '{"Authorization": "Basic dXNlcjpwYXNz"}',
+        "authorization=Basic dXNlcjpwYXNz",
+        '{"api_key": "json-secret"}',
+        '"password":"json-password"',
+        "refresh_token=refresh-secret",
+        "client_secret=client-secret",
+        "access_token: access-secret",
+        "db_password='db-secret'",
+        "Authorization: Bearer abc",
+        "authorization=bearer xyz",
+    ],
+)
+def test_snapshot_redacts_json_and_short_named_credentials(text):
+    task = _task(TaskStep(tool_name="http_request", expected_outcome=text))
+    sanitized = task.snapshot().steps[0].expected_outcome
+    for secret in (
+        "json-secret", "json-password", "client-secret", "access-secret",
+        "db-secret", "abc", "xyz",
+    ):
+        assert secret not in sanitized
+    assert "dXNlcjpwYXNz" not in sanitized
+    assert "REDACTED" in sanitized
+
+
+def test_snapshot_redacts_complete_pem_private_key_block():
+    pem = (
+        "Before text\n"
+        "-----BEGIN PRIVATE KEY-----\n"
+        "super-secret-key-material\n"
+        "-----END PRIVATE KEY-----\n"
+        "After text"
+    )
+    task = _task(TaskStep(tool_name="file_read", expected_outcome=pem))
+    sanitized = task.snapshot().steps[0].expected_outcome
+    assert "super-secret-key-material" not in sanitized
+    assert "BEGIN PRIVATE KEY" not in sanitized
+    assert "Before text" in sanitized
+    assert "After text" in sanitized
+
+
+def test_snapshot_redacts_truncated_pem_private_key_body():
+    task = _task(
+        TaskStep(
+            tool_name="file_read",
+            expected_outcome=(
+                "Safe prefix\n-----BEGIN RSA PRIVATE KEY-----\n"
+                "truncated-private-material"
+            ),
+        )
+    )
+    sanitized = task.snapshot().steps[0].expected_outcome
+    assert "truncated-private-material" not in sanitized
+    assert "BEGIN RSA PRIVATE KEY" not in sanitized
+    assert "Safe prefix" in sanitized
 
 
 def test_snapshot_preserves_normal_non_secret_text():

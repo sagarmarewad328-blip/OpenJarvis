@@ -10,6 +10,11 @@ from openjarvis.tasks.models import (
     TaskStep,
     TaskStepSnapshot,
 )
+from openjarvis.tasks.executor import (
+    TaskExecutionResult,
+    TaskExecutor,
+    TaskStepExecutionResult,
+)
 
 __all__ = [
     "StepStatus",
@@ -20,4 +25,7 @@ __all__ = [
     "TaskStatus",
     "TaskStep",
     "TaskStepSnapshot",
+    "TaskExecutionResult",
+    "TaskExecutor",
+    "TaskStepExecutionResult",
 ]
