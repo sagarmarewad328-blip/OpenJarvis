@@ -42,6 +42,13 @@ from openjarvis.tasks.plan_validator import (
     ValidatedPlanStep,
     validate_plan,
 )
+from openjarvis.tasks.approval import (
+    ApprovalRecord,
+    ApprovalVerificationResult,
+    ApprovalVerifier,
+    HMACApprovalVerifier,
+    sign_approval_record,
+)
 from openjarvis.tasks.preflight import (
     PreflightFinding,
     PreflightResult,
@@ -94,4 +101,9 @@ __all__ = [
     "PreflightResult",
     "PreflightStatus",
     "run_security_preflight",
+    "ApprovalRecord",
+    "ApprovalVerificationResult",
+    "ApprovalVerifier",
+    "HMACApprovalVerifier",
+    "sign_approval_record",
 ]
