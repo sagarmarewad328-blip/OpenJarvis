@@ -1429,6 +1429,22 @@ class CapabilitiesConfig:
 
 
 @dataclass(slots=True)
+class TaskApprovalConfig:
+    """Persistent trusted task approval settings (disabled by default)."""
+
+    enabled: bool = False
+    db_path: str = field(
+        default_factory=lambda: str(get_data_dir() / "task_approvals.db")
+    )
+    key_path: str = ""
+    key_env_var: str = ""
+    trusted_approvers: List[str] = field(default_factory=list)
+    require_persisted: bool = False
+    max_clock_skew_seconds: int = 60
+    max_ttl_seconds: int = 86_400
+
+
+@dataclass(slots=True)
 class SecurityConfig:
     """Security guardrails settings."""
 
@@ -1457,6 +1473,7 @@ class SecurityConfig:
         default_factory=lambda: str(get_config_dir() / ".vault_key")
     )
     capabilities: CapabilitiesConfig = field(default_factory=CapabilitiesConfig)
+    task_approval: TaskApprovalConfig = field(default_factory=TaskApprovalConfig)
 
 
 # ---------------------------------------------------------------------------
@@ -2155,11 +2172,47 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
 
         # Expand security profile (user TOML overrides take precedence)
         _security_data = data.get("security", {})
+        if not isinstance(_security_data, dict):
+            raise ValueError("[security] must be a TOML table")
+        if "task_approval" in _security_data:
+            _ta_raw = _security_data["task_approval"]
+            if not isinstance(_ta_raw, dict):
+                raise ValueError("[security.task_approval] must be a TOML table")
+            _allowed_ta_keys = set(TaskApprovalConfig.__dataclass_fields__)
+            _unknown_ta_keys = sorted(set(_ta_raw) - _allowed_ta_keys)
+            if _unknown_ta_keys:
+                raise ValueError(
+                    "Unknown key(s) in [security.task_approval]: "
+                    + ", ".join(_unknown_ta_keys)
+                )
+            for _bool_key in ("enabled", "require_persisted"):
+                if _bool_key in _ta_raw and type(_ta_raw[_bool_key]) is not bool:
+                    raise ValueError(
+                        f"[security.task_approval].{_bool_key} must be a boolean"
+                    )
+            for _int_key in ("max_clock_skew_seconds", "max_ttl_seconds"):
+                if _int_key in _ta_raw and type(_ta_raw[_int_key]) is not int:
+                    raise ValueError(
+                        f"[security.task_approval].{_int_key} must be an integer"
+                    )
+            if "trusted_approvers" in _ta_raw:
+                _ta_approvers = _ta_raw["trusted_approvers"]
+                if not isinstance(_ta_approvers, list) or not all(
+                    type(item) is str for item in _ta_approvers
+                ):
+                    raise ValueError(
+                        "[security.task_approval].trusted_approvers must be a list of strings"
+                    )
         _user_security_keys = set(_security_data)
         if isinstance(_security_data.get("capabilities"), dict):
             _user_security_keys.discard("capabilities")
             _user_security_keys.update(
                 f"capabilities.{key}" for key in _security_data["capabilities"]
+            )
+        if isinstance(_security_data.get("task_approval"), dict):
+            _user_security_keys.discard("task_approval")
+            _user_security_keys.update(
+                f"task_approval.{key}" for key in _security_data["task_approval"]
             )
         apply_security_profile(cfg.security, cfg.server, overrides=_user_security_keys)
 
@@ -2518,6 +2571,7 @@ __all__ = [
     "BlueBubblesChannelConfig",
     "BrowserConfig",
     "CapabilitiesConfig",
+    "TaskApprovalConfig",
     "ChannelConfig",
     "ConfigurationError",
     "DEFAULT_CONFIG_DIR",

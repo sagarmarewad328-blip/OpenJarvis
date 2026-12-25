@@ -49,6 +49,19 @@ from openjarvis.tasks.approval import (
     HMACApprovalVerifier,
     sign_approval_record,
 )
+from openjarvis.tasks.approval_runtime import (
+    MAX_KEY_INPUT_BYTES,
+    TaskApprovalRuntime,
+    TaskApprovalRuntimeError,
+    build_task_approval_runtime,
+    load_task_approval_key,
+)
+from openjarvis.tasks.approval_store import (
+    ConsumeOutcome,
+    PersistentHMACApprovalVerifier,
+    SQLiteTaskApprovalStore,
+    TaskApprovalStoreError,
+)
 from openjarvis.tasks.preflight import (
     PreflightFinding,
     PreflightResult,
@@ -106,4 +119,13 @@ __all__ = [
     "ApprovalVerifier",
     "HMACApprovalVerifier",
     "sign_approval_record",
+    "ConsumeOutcome",
+    "PersistentHMACApprovalVerifier",
+    "SQLiteTaskApprovalStore",
+    "TaskApprovalStoreError",
+    "MAX_KEY_INPUT_BYTES",
+    "TaskApprovalRuntime",
+    "TaskApprovalRuntimeError",
+    "build_task_approval_runtime",
+    "load_task_approval_key",
 ]

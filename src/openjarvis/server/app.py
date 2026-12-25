@@ -181,6 +181,8 @@ def create_app(
     capability_policy=None,
     rate_limiter=None,
     audit_logger=None,
+    task_approval_verifier=None,
+    task_approval_store=None,
     model_pull_provider: ModelPullProvider | None = None,
     api_key: str = "",
     webhook_config: dict | None = None,
@@ -325,6 +327,52 @@ def create_app(
     app.state.capability_policy = capability_policy
     app.state.rate_limiter = rate_limiter
     app.state.audit_logger = audit_logger
+    app.state.task_approval_verifier = None
+    app.state._task_approval_lock = threading.Lock()
+    app.state._task_approval_runtime = None
+    app.state._owns_task_approval_runtime = False
+    app.state._task_approval_store = None
+    _pending_approval_cfg = None
+    if task_approval_store is not None and task_approval_verifier is None:
+        raise ValueError(
+            "task_approval_store requires task_approval_verifier"
+        )
+    if task_approval_verifier is not None:
+        from openjarvis.tasks.approval import ApprovalVerifier
+
+        if (
+            isinstance(task_approval_verifier, (bool, int, str, bytes, type))
+            or not isinstance(task_approval_verifier, ApprovalVerifier)
+            or not callable(getattr(task_approval_verifier, "verify", None))
+        ):
+            raise TypeError(
+                "task_approval_verifier must implement callable verify()"
+            )
+        if task_approval_store is not None:
+            from openjarvis.tasks.approval_store import SQLiteTaskApprovalStore
+
+            if not isinstance(task_approval_store, SQLiteTaskApprovalStore):
+                raise TypeError(
+                    "task_approval_store must be a SQLiteTaskApprovalStore instance"
+                )
+        app.state.task_approval_verifier = task_approval_verifier
+        app.state._task_approval_store = task_approval_store
+    elif config is not None:
+        from openjarvis.core.config import TaskApprovalConfig
+
+        _sec_cfg = getattr(config, "security", None)
+        _approval_cfg = getattr(_sec_cfg, "task_approval", None)
+        if _approval_cfg is not None:
+            if not isinstance(_approval_cfg, TaskApprovalConfig):
+                raise RuntimeError(
+                    "Task approval configuration must be a TaskApprovalConfig"
+                )
+            if type(_approval_cfg.enabled) is not bool:
+                raise RuntimeError(
+                    "Task approval enabled setting must be a boolean"
+                )
+            if _approval_cfg.enabled:
+                _pending_approval_cfg = _approval_cfg
     app.state.mcp_tools = list(mcp_tools or [])
     app.state._mcp_discovery_lock = threading.Lock()
     app.state._mcp_clients_lock = threading.Lock()
@@ -421,6 +469,7 @@ def create_app(
         # to this app process. Close it only after every tracked consumer has
         # been drained; injected/borrowed backends remain the caller's concern.
         owned_memory_backend = None
+        owned_approval_runtime = None
         runtime_drained = scheduler_drained and not alive
         if runtime_drained:
             with app.state._memory_backend_lock:
@@ -428,6 +477,12 @@ def create_app(
                     owned_memory_backend = app.state.memory_backend
                     app.state.memory_backend = None
                     app.state._owns_memory_backend = False
+            with app.state._task_approval_lock:
+                if app.state._owns_task_approval_runtime:
+                    owned_approval_runtime = app.state._task_approval_runtime
+                    app.state._task_approval_runtime = None
+                    app.state.task_approval_verifier = None
+                    app.state._owns_task_approval_runtime = False
         else:
             # A live worker may itself hold _memory_backend_lock while opening
             # the backend. Respect the bounded shutdown deadline: do not wait
@@ -436,12 +491,23 @@ def create_app(
                 "Skipping memory backend cleanup because managed runtime "
                 "consumers did not stop"
             )
+            if app.state._owns_task_approval_runtime:
+                logger.warning(
+                    "Skipping task approval runtime cleanup because managed "
+                    "runtime consumers did not stop"
+                )
         close_memory = getattr(owned_memory_backend, "close", None)
         if callable(close_memory):
             try:
                 close_memory()
             except Exception:
                 logger.debug("Memory backend shutdown failed", exc_info=True)
+        close_approval = getattr(owned_approval_runtime, "close", None)
+        if callable(close_approval):
+            try:
+                close_approval()
+            except Exception:
+                logger.debug("Task approval runtime shutdown failed", exc_info=True)
 
     # Wire up trace store if traces are enabled.
     #
@@ -586,6 +652,16 @@ def create_app(
                 static_dir / "index.html",
                 headers=_NO_CACHE_HEADERS,
             )
+
+    # Initialize the persistent task approval runtime last so earlier route or
+    # middleware setup failures cannot leak an open SQLite WAL handle.
+    if _pending_approval_cfg is not None:
+        from openjarvis.tasks.approval_runtime import build_task_approval_runtime
+
+        _approval_runtime = build_task_approval_runtime(_pending_approval_cfg)
+        app.state.task_approval_verifier = _approval_runtime.verifier
+        app.state._task_approval_runtime = _approval_runtime
+        app.state._owns_task_approval_runtime = True
 
     return app
 

@@ -372,6 +372,121 @@ def _revalidate_record(record: Any) -> ApprovalRecord:
     return ApprovalRecord(**fields)
 
 
+def _validate_policy_and_approvers(
+    *,
+    signing_key: bytes,
+    trusted_approvers: Iterable[str],
+    max_clock_skew_seconds: int,
+    max_ttl_seconds: int,
+) -> tuple[bytes, frozenset[str], timedelta, timedelta]:
+    key = _validate_signing_key(signing_key)
+    if isinstance(trusted_approvers, (str, bytes, bytearray)):
+        raise TypeError("trusted_approvers must be an iterable of approver IDs")
+    approvers = frozenset(
+        _validate_identifier(a, "approver_id", max_len=MAX_APPROVER_ID_CHARS)
+        for a in trusted_approvers
+    )
+    if not approvers:
+        raise ValueError("trusted_approvers must not be empty")
+    if not _is_strict_int(max_clock_skew_seconds) or not (
+        0 <= max_clock_skew_seconds <= MAX_CLOCK_SKEW_SECONDS
+    ):
+        raise ValueError(
+            f"max_clock_skew_seconds must be an integer in 0..{MAX_CLOCK_SKEW_SECONDS}"
+        )
+    if not _is_strict_int(max_ttl_seconds) or not (
+        1 <= max_ttl_seconds <= MAX_APPROVAL_TTL_SECONDS
+    ):
+        raise ValueError(
+            f"max_ttl_seconds must be an integer in 1..{MAX_APPROVAL_TTL_SECONDS}"
+        )
+    return (
+        key,
+        approvers,
+        timedelta(seconds=max_clock_skew_seconds),
+        timedelta(seconds=max_ttl_seconds),
+    )
+
+
+def _verify_hmac_claims(
+    record: ApprovalRecord,
+    *,
+    signing_key: bytes,
+    trusted_approvers: frozenset[str],
+    max_clock_skew: timedelta,
+    max_ttl: timedelta,
+    expected_plan_digest: str,
+    expected_agent_id: str,
+    now: Optional[datetime],
+) -> tuple[
+    Optional[tuple[ApprovalRecord, datetime]],
+    Optional[ApprovalVerificationResult],
+]:
+    """Validate inputs, verify HMAC-SHA256 FIRST, then check claims and window."""
+    if (
+        type(expected_plan_digest) is not str
+        or not _SAFE_DIGEST.fullmatch(expected_plan_digest)
+    ):
+        return None, _reject("invalid_plan_digest", "expected plan_digest is invalid")
+    try:
+        _validate_identifier(
+            expected_agent_id, "expected_agent_id", max_len=MAX_AGENT_ID_CHARS
+        )
+    except ValueError:
+        return None, _reject("invalid_agent_id", "expected agent_id is invalid")
+
+    try:
+        clean = _revalidate_record(record)
+    except Exception:
+        return None, _reject("invalid_record", "approval record is malformed")
+
+    current_time = (
+        datetime.now(timezone.utc)
+        if now is None
+        else _validate_aware_utc(now, "now")
+    )
+
+    # Verify cryptographic authenticity BEFORE inspecting claims to
+    # prevent unauthenticated approver/digest/agent enumeration.
+    expected_sig = _compute_hmac_hex(signing_key, clean.canonical_bytes())
+    if not hmac.compare_digest(
+        expected_sig.encode("ascii"), clean.signature.encode("ascii")
+    ):
+        return None, _reject("invalid_signature", "approval signature is invalid")
+
+    if clean.approver_id not in trusted_approvers:
+        return None, _reject("untrusted_approver", "approver is not trusted")
+
+    if not hmac.compare_digest(
+        clean.plan_digest.encode("ascii"),
+        expected_plan_digest.encode("ascii"),
+    ):
+        return None, _reject(
+            "plan_digest_mismatch",
+            "approval does not match the requested plan digest",
+        )
+
+    if not hmac.compare_digest(
+        clean.agent_id.encode("utf-8"),
+        expected_agent_id.encode("utf-8"),
+    ):
+        return None, _reject(
+            "agent_id_mismatch",
+            "approval does not match the requested agent ID",
+        )
+
+    if clean.issued_at > current_time + max_clock_skew:
+        return None, _reject("future_dated", "approval issue time is in the future")
+
+    if clean.expires_at <= current_time:
+        return None, _reject("expired", "approval has expired")
+
+    if (clean.expires_at - clean.issued_at) > max_ttl:
+        return None, _reject("ttl_exceeded", "approval lifetime exceeds policy limit")
+
+    return (clean, current_time), None
+
+
 class HMACApprovalVerifier:
     """Deny-by-default HMAC-SHA256 approval verifier with monotonic replay cache.
 
@@ -387,37 +502,23 @@ class HMACApprovalVerifier:
         max_ttl_seconds: int = MAX_APPROVAL_TTL_SECONDS,
         max_consumed_nonces: int = MAX_CONSUMED_NONCES,
     ) -> None:
-        self._signing_key = _validate_signing_key(signing_key)
-        if isinstance(trusted_approvers, (str, bytes, bytearray)):
-            raise TypeError("trusted_approvers must be an iterable of approver IDs")
-        approvers = frozenset(
-            _validate_identifier(a, "approver_id", max_len=MAX_APPROVER_ID_CHARS)
-            for a in trusted_approvers
+        (
+            self._signing_key,
+            self._trusted_approvers,
+            self._max_clock_skew,
+            self._max_ttl,
+        ) = _validate_policy_and_approvers(
+            signing_key=signing_key,
+            trusted_approvers=trusted_approvers,
+            max_clock_skew_seconds=max_clock_skew_seconds,
+            max_ttl_seconds=max_ttl_seconds,
         )
-        if not approvers:
-            raise ValueError("trusted_approvers must not be empty")
-        self._trusted_approvers = approvers
-
-        if not _is_strict_int(max_clock_skew_seconds) or not (
-            0 <= max_clock_skew_seconds <= MAX_CLOCK_SKEW_SECONDS
-        ):
-            raise ValueError(
-                f"max_clock_skew_seconds must be an integer in 0..{MAX_CLOCK_SKEW_SECONDS}"
-            )
-        if not _is_strict_int(max_ttl_seconds) or not (
-            1 <= max_ttl_seconds <= MAX_APPROVAL_TTL_SECONDS
-        ):
-            raise ValueError(
-                f"max_ttl_seconds must be an integer in 1..{MAX_APPROVAL_TTL_SECONDS}"
-            )
         if not _is_strict_int(max_consumed_nonces) or not (
             1 <= max_consumed_nonces <= MAX_CONSUMED_NONCES
         ):
             raise ValueError(
                 f"max_consumed_nonces must be an integer in 1..{MAX_CONSUMED_NONCES}"
             )
-        self._max_clock_skew = timedelta(seconds=max_clock_skew_seconds)
-        self._max_ttl = timedelta(seconds=max_ttl_seconds)
         self._max_consumed_nonces = max_consumed_nonces
         self._lock = threading.Lock()
         self._consumed_nonces: dict[str, datetime] = {}
@@ -442,66 +543,22 @@ class HMACApprovalVerifier:
     ) -> ApprovalVerificationResult:
         """Verify signature first, then bindings, approver trust, window, and nonce."""
         try:
-            if (
-                type(expected_plan_digest) is not str
-                or not _SAFE_DIGEST.fullmatch(expected_plan_digest)
-            ):
-                return _reject("invalid_plan_digest", "expected plan_digest is invalid")
-            try:
-                _validate_identifier(
-                    expected_agent_id, "expected_agent_id", max_len=MAX_AGENT_ID_CHARS
-                )
-            except ValueError:
-                return _reject("invalid_agent_id", "expected agent_id is invalid")
-
-            try:
-                clean = _revalidate_record(record)
-            except Exception:
-                return _reject("invalid_record", "approval record is malformed")
-
-            current_time = (
-                datetime.now(timezone.utc)
-                if now is None
-                else _validate_aware_utc(now, "now")
+            verified, rejection = _verify_hmac_claims(
+                record,
+                signing_key=self._signing_key,
+                trusted_approvers=self._trusted_approvers,
+                max_clock_skew=self._max_clock_skew,
+                max_ttl=self._max_ttl,
+                expected_plan_digest=expected_plan_digest,
+                expected_agent_id=expected_agent_id,
+                now=now,
             )
-
-            # Verify cryptographic authenticity BEFORE inspecting claims to
-            # prevent unauthenticated approver/digest/agent enumeration.
-            expected_sig = _compute_hmac_hex(self._signing_key, clean.canonical_bytes())
-            if not hmac.compare_digest(
-                expected_sig.encode("ascii"), clean.signature.encode("ascii")
-            ):
-                return _reject("invalid_signature", "approval signature is invalid")
-
-            if clean.approver_id not in self._trusted_approvers:
-                return _reject("untrusted_approver", "approver is not trusted")
-
-            if not hmac.compare_digest(
-                clean.plan_digest.encode("ascii"),
-                expected_plan_digest.encode("ascii"),
-            ):
-                return _reject(
-                    "plan_digest_mismatch",
-                    "approval does not match the requested plan digest",
+            if rejection is not None or verified is None:
+                return rejection or _reject(
+                    "verification_error",
+                    "approval verification failed closed due to an unexpected error",
                 )
-
-            if not hmac.compare_digest(
-                clean.agent_id.encode("utf-8"),
-                expected_agent_id.encode("utf-8"),
-            ):
-                return _reject(
-                    "agent_id_mismatch",
-                    "approval does not match the requested agent ID",
-                )
-
-            if clean.issued_at > current_time + self._max_clock_skew:
-                return _reject("future_dated", "approval issue time is in the future")
-
-            if clean.expires_at <= current_time:
-                return _reject("expired", "approval has expired")
-
-            if (clean.expires_at - clean.issued_at) > self._max_ttl:
-                return _reject("ttl_exceeded", "approval lifetime exceeds policy limit")
+            clean, current_time = verified
 
             # Consume nonce only after every verification check has passed.
             # Use a monotonic pruning watermark + min-heap so backward clock
