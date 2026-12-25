@@ -68,6 +68,12 @@ from openjarvis.tasks.preflight import (
     PreflightStatus,
     run_security_preflight,
 )
+from openjarvis.tasks.store import (
+    DEFAULT_TASKS_DB_FILENAME,
+    SQLiteTaskStore,
+    TASKS_SCHEMA_VERSION,
+    TaskStoreError,
+)
 from openjarvis.tasks.tool_catalog import (
     ToolCatalog,
     ToolCatalogEntry,
@@ -138,4 +144,8 @@ __all__ = [
     "StepVerificationOutcome",
     "TaskVerificationResult",
     "verify_task",
+    "DEFAULT_TASKS_DB_FILENAME",
+    "SQLiteTaskStore",
+    "TASKS_SCHEMA_VERSION",
+    "TaskStoreError",
 ]
