@@ -73,6 +73,12 @@ from openjarvis.tasks.tool_catalog import (
     ToolCatalogEntry,
     build_tool_catalog,
 )
+from openjarvis.tasks.verifier import (
+    StepEvidenceVerifier,
+    StepVerificationOutcome,
+    TaskVerificationResult,
+    verify_task,
+)
 
 __all__ = [
     "StepStatus",
@@ -128,4 +134,8 @@ __all__ = [
     "TaskApprovalRuntimeError",
     "build_task_approval_runtime",
     "load_task_approval_key",
+    "StepEvidenceVerifier",
+    "StepVerificationOutcome",
+    "TaskVerificationResult",
+    "verify_task",
 ]
