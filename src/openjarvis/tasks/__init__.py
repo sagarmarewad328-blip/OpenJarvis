@@ -42,6 +42,12 @@ from openjarvis.tasks.plan_validator import (
     ValidatedPlanStep,
     validate_plan,
 )
+from openjarvis.tasks.preflight import (
+    PreflightFinding,
+    PreflightResult,
+    PreflightStatus,
+    run_security_preflight,
+)
 from openjarvis.tasks.tool_catalog import (
     ToolCatalog,
     ToolCatalogEntry,
@@ -84,4 +90,8 @@ __all__ = [
     "ValidatedPlan",
     "ValidatedPlanStep",
     "validate_plan",
+    "PreflightFinding",
+    "PreflightResult",
+    "PreflightStatus",
+    "run_security_preflight",
 ]
