@@ -8,6 +8,7 @@ found in the TOML file.
 from __future__ import annotations
 
 import functools
+import math
 import os
 import platform
 import shutil
@@ -1429,6 +1430,21 @@ class CapabilitiesConfig:
 
 
 @dataclass(slots=True)
+class TasksConfig:
+    """Persistent task orchestration settings (disabled by default)."""
+
+    enabled: bool = False
+    db_path: str = field(default_factory=lambda: str(get_data_dir() / "tasks.db"))
+    allowed_tools: List[str] = field(default_factory=list)
+    default_timeout: float = 30.0
+    max_planner_tokens: int = 2_048
+    pending_plan_ttl_seconds: int = 900
+    max_pending_plans: int = 1_000
+    max_concurrent_tasks: int = 64
+    shutdown_timeout_seconds: float = 5.0
+
+
+@dataclass(slots=True)
 class TaskApprovalConfig:
     """Persistent trusted task approval settings (disabled by default)."""
 
@@ -1808,6 +1824,7 @@ class JarvisConfig:
     traces: TracesConfig = field(default_factory=TracesConfig)
     channel: ChannelConfig = field(default_factory=ChannelConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
+    tasks: TasksConfig = field(default_factory=TasksConfig)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
@@ -2123,6 +2140,43 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
         # Run backward-compat migrations before applying
         _migrate_toml_data(data, cfg)
 
+        # Strictly validate [tasks] before applying TOML overrides.
+        if "tasks" in data:
+            _tasks_raw = data["tasks"]
+            if not isinstance(_tasks_raw, dict):
+                raise ValueError("[tasks] must be a TOML table")
+            _allowed_tasks_keys = set(TasksConfig.__dataclass_fields__)
+            _unknown_tasks_keys = sorted(set(_tasks_raw) - _allowed_tasks_keys)
+            if _unknown_tasks_keys:
+                raise ValueError(
+                    "Unknown key(s) in [tasks]: " + ", ".join(_unknown_tasks_keys)
+                )
+            if "enabled" in _tasks_raw and type(_tasks_raw["enabled"]) is not bool:
+                raise ValueError("[tasks].enabled must be a boolean")
+            if "db_path" in _tasks_raw and type(_tasks_raw["db_path"]) is not str:
+                raise ValueError("[tasks].db_path must be a string")
+            if "allowed_tools" in _tasks_raw:
+                _t_tools = _tasks_raw["allowed_tools"]
+                if not isinstance(_t_tools, list) or not all(
+                    type(item) is str for item in _t_tools
+                ):
+                    raise ValueError("[tasks].allowed_tools must be a list of strings")
+            for _int_key in (
+                "max_planner_tokens",
+                "pending_plan_ttl_seconds",
+                "max_pending_plans",
+                "max_concurrent_tasks",
+            ):
+                if _int_key in _tasks_raw and type(_tasks_raw[_int_key]) is not int:
+                    raise ValueError(f"[tasks].{_int_key} must be an integer")
+            for _float_key in ("default_timeout", "shutdown_timeout_seconds"):
+                if _float_key in _tasks_raw:
+                    _fval = _tasks_raw[_float_key]
+                    if type(_fval) not in (int, float) or not math.isfinite(_fval):
+                        raise ValueError(
+                            f"[tasks].{_float_key} must be a finite number"
+                        )
+
         # All top-level sections — recursive _apply_toml_section handles
         # nested sub-configs (engine.ollama, learning.routing, channel.*, etc.)
         top_sections = (
@@ -2136,6 +2190,7 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
             "analytics",
             "traces",
             "security",
+            "tasks",
             "channel",
             "tools",
             "sandbox",

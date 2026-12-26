@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import pathlib
 import threading
@@ -160,6 +161,195 @@ class _NoCacheStaticFiles(StaticFiles):
         await super().__call__(scope, receive, _send_with_headers)
 
 
+def _build_task_service_from_config(
+    tasks_cfg,
+    *,
+    config,
+    engine,
+    model: str,
+    bus,
+    memory_backend,
+    capability_policy,
+    rate_limiter,
+    approval_verifier,
+    approval_db_path: str = "",
+):
+    """Strictly validate ``TasksConfig`` and construct an owned ``TaskService``."""
+    from openjarvis.agents.tool_resolver import (
+        ensure_registries_populated,
+        resolve_agent_tools,
+    )
+    from openjarvis.core.config import TasksConfig
+    from openjarvis.security.boundary import BoundaryGuard
+    from openjarvis.security.capabilities import CapabilityPolicy
+    from openjarvis.security.rate_limiter import RateLimiter
+    from openjarvis.security.scanner import PIIScanner, SecretScanner
+    from openjarvis.tasks.approval import _has_control_chars, _is_strict_int
+    from openjarvis.tasks.service import (
+        MAX_CONCURRENT_TASKS_LIMIT,
+        MAX_PENDING_PLANS_LIMIT,
+        MAX_PENDING_PLAN_TTL_SECONDS,
+        MAX_TASK_TIMEOUT_SECONDS,
+        TaskService,
+    )
+    from openjarvis.tasks.store import SQLiteTaskStore
+    from openjarvis.tasks.tool_catalog import build_tool_catalog
+    from openjarvis.tasks.verifier import _is_valid_ident
+
+    if not isinstance(tasks_cfg, TasksConfig):
+        raise RuntimeError("Tasks configuration must be a TasksConfig")
+    if type(tasks_cfg.enabled) is not bool:
+        raise RuntimeError("Tasks enabled setting must be a boolean")
+
+    db_path = tasks_cfg.db_path
+    if (
+        type(db_path) is not str
+        or not db_path.strip()
+        or db_path != db_path.strip()
+        or "\x00" in db_path
+        or _has_control_chars(db_path)
+        or db_path == ":memory:"
+    ):
+        raise RuntimeError("Tasks db_path must be a valid non-memory file path")
+    expanded_db_path = pathlib.Path(db_path).expanduser()
+    if not expanded_db_path.is_absolute():
+        raise RuntimeError("Tasks db_path must be an absolute path")
+    resolved_db_path = expanded_db_path.resolve(strict=False)
+    if approval_db_path:
+        try:
+            resolved_approval_path = (
+                pathlib.Path(approval_db_path).expanduser().resolve(strict=False)
+            )
+        except Exception:
+            resolved_approval_path = None
+        if resolved_approval_path is not None and resolved_db_path == resolved_approval_path:
+            raise RuntimeError("Tasks db_path must be isolated from task_approvals.db")
+
+    raw_tools = tasks_cfg.allowed_tools
+    if not isinstance(raw_tools, list) or not raw_tools:
+        raise RuntimeError("Tasks requires a non-empty allowed_tools allowlist")
+    clean_tools: list[str] = []
+    seen_tools: set[str] = set()
+    for name in raw_tools:
+        if type(name) is not str or not _is_valid_ident(name):
+            raise RuntimeError("Tasks allowed_tools entries must be valid identifiers")
+        if "*" in name or name.startswith(("mcp:", "mcp__", "mcp_")):
+            raise RuntimeError("Tasks allowed_tools must not contain wildcards or MCP tools")
+        if name in seen_tools:
+            raise RuntimeError("Tasks allowed_tools must not contain duplicates")
+        seen_tools.add(name)
+        clean_tools.append(name)
+
+    if (
+        type(tasks_cfg.default_timeout) not in (int, float)
+        or not math.isfinite(tasks_cfg.default_timeout)
+        or not (0.0 < float(tasks_cfg.default_timeout) <= MAX_TASK_TIMEOUT_SECONDS)
+    ):
+        raise RuntimeError("Tasks default_timeout is out of valid bounds")
+    if (
+        not _is_strict_int(tasks_cfg.max_planner_tokens)
+        or tasks_cfg.max_planner_tokens <= 0
+    ):
+        raise RuntimeError("Tasks max_planner_tokens must be a positive integer")
+    if not _is_strict_int(tasks_cfg.pending_plan_ttl_seconds) or not (
+        1 <= tasks_cfg.pending_plan_ttl_seconds <= MAX_PENDING_PLAN_TTL_SECONDS
+    ):
+        raise RuntimeError("Tasks pending_plan_ttl_seconds is out of valid bounds")
+    if not _is_strict_int(tasks_cfg.max_pending_plans) or not (
+        1 <= tasks_cfg.max_pending_plans <= MAX_PENDING_PLANS_LIMIT
+    ):
+        raise RuntimeError("Tasks max_pending_plans is out of valid bounds")
+    if not _is_strict_int(tasks_cfg.max_concurrent_tasks) or not (
+        1 <= tasks_cfg.max_concurrent_tasks <= MAX_CONCURRENT_TASKS_LIMIT
+    ):
+        raise RuntimeError("Tasks max_concurrent_tasks is out of valid bounds")
+    if (
+        type(tasks_cfg.shutdown_timeout_seconds) not in (int, float)
+        or not math.isfinite(tasks_cfg.shutdown_timeout_seconds)
+        or float(tasks_cfg.shutdown_timeout_seconds) < 0.0
+    ):
+        raise RuntimeError("Tasks shutdown_timeout_seconds must be finite and >= 0")
+
+    if not isinstance(capability_policy, CapabilityPolicy):
+        raise RuntimeError("Tasks requires an enabled CapabilityPolicy")
+    if capability_policy._default_deny is not True:
+        raise RuntimeError("Tasks requires deny-by-default CapabilityPolicy")
+    if not isinstance(rate_limiter, RateLimiter):
+        raise RuntimeError("Tasks requires an enabled RateLimiter")
+
+    # Resolve allowlisted tools once (MCP disabled) to verify existence, reject
+    # MCP entries, and determine whether an outbound BoundaryGuard is required.
+    ensure_registries_populated()
+    resolved = resolve_agent_tools(
+        {"config": {"tools": clean_tools, "mcp_tools": False}},
+        engine=engine,
+        model=model,
+        memory_backend=memory_backend,
+        app_config=config,
+    )
+    try:
+        catalog = build_tool_catalog(resolved, allow_mcp=False)
+        for name in clean_tools:
+            entry = catalog.entries.get(name)
+            if entry is None:
+                raise RuntimeError(f"Tasks allowed tool is not available: {name}")
+            if getattr(entry, "is_mcp", False):
+                raise RuntimeError("Tasks must not enable MCP tools")
+        has_external_tools = any(
+            not getattr(tool, "is_local", True) for tool in resolved.instances
+        )
+    finally:
+        resolved.close()
+
+    sec_cfg = getattr(config, "security", None)
+    sec_enabled = bool(getattr(sec_cfg, "enabled", False))
+    sec_mode = getattr(sec_cfg, "mode", "")
+    scanners = []
+    if sec_enabled:
+        if getattr(sec_cfg, "secret_scanner", False):
+            scanners.append(SecretScanner())
+        if getattr(sec_cfg, "pii_scanner", False):
+            scanners.append(PIIScanner())
+
+    boundary_guard = None
+    if sec_enabled and sec_mode in {"redact", "block"} and scanners:
+        boundary_guard = BoundaryGuard(
+            mode=sec_mode,
+            enabled=True,
+            bus=bus,
+            scanners=scanners,
+        )
+    elif has_external_tools:
+        raise RuntimeError(
+            "External task tools require enabled security scanners and redact or block mode"
+        )
+
+    store = SQLiteTaskStore(db_path=expanded_db_path)
+    try:
+        return TaskService(
+            engine=engine,
+            model=model,
+            allowed_tools=clean_tools,
+            store=store,
+            capability_policy=capability_policy,
+            rate_limiter=rate_limiter,
+            boundary_guard=boundary_guard,
+            approval_verifier=approval_verifier,
+            bus=bus,
+            memory_backend=memory_backend,
+            app_config=config,
+            default_timeout=float(tasks_cfg.default_timeout),
+            max_planner_tokens=tasks_cfg.max_planner_tokens,
+            pending_plan_ttl_seconds=tasks_cfg.pending_plan_ttl_seconds,
+            max_pending_plans=tasks_cfg.max_pending_plans,
+            max_concurrent_tasks=tasks_cfg.max_concurrent_tasks,
+            owns_store=True,
+        )
+    except BaseException:
+        store.close()
+        raise
+
+
 def create_app(
     engine,
     model: str,
@@ -183,6 +373,7 @@ def create_app(
     audit_logger=None,
     task_approval_verifier=None,
     task_approval_store=None,
+    task_service=None,
     model_pull_provider: ModelPullProvider | None = None,
     api_key: str = "",
     webhook_config: dict | None = None,
@@ -373,6 +564,40 @@ def create_app(
                 )
             if _approval_cfg.enabled:
                 _pending_approval_cfg = _approval_cfg
+    app.state.task_service = None
+    app.state._task_service_lock = threading.Lock()
+    app.state._owns_task_service = False
+    app.state._task_service_shutdown_timeout = 5.0
+    _pending_tasks_cfg = None
+    if task_service is not None:
+        from openjarvis.tasks.service import TaskService
+
+        if not isinstance(task_service, TaskService):
+            raise TypeError("task_service must be a TaskService instance")
+        app.state.task_service = task_service
+    elif config is not None:
+        from openjarvis.core.config import TasksConfig
+
+        _tasks_cfg = getattr(config, "tasks", None)
+        if _tasks_cfg is not None:
+            if not isinstance(_tasks_cfg, TasksConfig):
+                raise RuntimeError("Tasks configuration must be a TasksConfig")
+            if type(_tasks_cfg.enabled) is not bool:
+                raise RuntimeError("Tasks enabled setting must be a boolean")
+            if _tasks_cfg.enabled:
+                if (
+                    type(api_key) is not str
+                    or not api_key.strip()
+                    or api_key != api_key.strip()
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key)
+                ):
+                    raise RuntimeError(
+                        "Tasks API requires a non-empty api_key for authentication"
+                    )
+                _pending_tasks_cfg = _tasks_cfg
+                app.state._task_service_shutdown_timeout = float(
+                    _tasks_cfg.shutdown_timeout_seconds
+                )
     app.state.mcp_tools = list(mcp_tools or [])
     app.state._mcp_discovery_lock = threading.Lock()
     app.state._mcp_clients_lock = threading.Lock()
@@ -464,6 +689,23 @@ def create_app(
         alive = [thread.name for thread in managed_workers if thread.is_alive()]
         if alive:
             logger.warning("Managed workers did not stop during shutdown: %s", alive)
+
+        # Shut down TaskService BEFORE closing the task approval runtime and
+        # memory backend so active submit/resume calls drain while their
+        # dependencies remain open.
+        owned_task_service = None
+        with app.state._task_service_lock:
+            if app.state._owns_task_service:
+                owned_task_service = app.state.task_service
+                app.state.task_service = None
+                app.state._owns_task_service = False
+                task_shutdown_timeout = app.state._task_service_shutdown_timeout
+        close_task_service = getattr(owned_task_service, "close", None)
+        if callable(close_task_service):
+            try:
+                close_task_service(timeout=task_shutdown_timeout)
+            except Exception:
+                logger.debug("Task service shutdown failed", exc_info=True)
 
         # A backend created by ``serve`` or lazily by a managed route belongs
         # to this app process. Close it only after every tracked consumer has
@@ -596,6 +838,10 @@ def create_app(
 
             app.add_middleware(AuthMiddleware, api_key=api_key)
         except Exception as exc:
+            if _pending_tasks_cfg is not None:
+                raise RuntimeError(
+                    "Tasks API requires AuthMiddleware initialization"
+                ) from None
             logger.debug("Auth middleware init skipped: %s", exc)
 
     # Register CORS last so it is the outermost middleware. In addition to
@@ -653,15 +899,43 @@ def create_app(
                 headers=_NO_CACHE_HEADERS,
             )
 
-    # Initialize the persistent task approval runtime last so earlier route or
-    # middleware setup failures cannot leak an open SQLite WAL handle.
+    # Initialize persistent task approval runtime and TaskService last so
+    # earlier route or middleware setup failures cannot leak open SQLite WAL handles.
+    _approval_db_path = ""
     if _pending_approval_cfg is not None:
         from openjarvis.tasks.approval_runtime import build_task_approval_runtime
 
+        _approval_db_path = _pending_approval_cfg.db_path
         _approval_runtime = build_task_approval_runtime(_pending_approval_cfg)
         app.state.task_approval_verifier = _approval_runtime.verifier
         app.state._task_approval_runtime = _approval_runtime
         app.state._owns_task_approval_runtime = True
+
+    if _pending_tasks_cfg is not None:
+        try:
+            _owned_service = _build_task_service_from_config(
+                _pending_tasks_cfg,
+                config=config,
+                engine=engine,
+                model=model,
+                bus=bus,
+                memory_backend=memory_backend,
+                capability_policy=capability_policy,
+                rate_limiter=rate_limiter,
+                approval_verifier=app.state.task_approval_verifier,
+                approval_db_path=_approval_db_path,
+            )
+        except BaseException:
+            if app.state._owns_task_approval_runtime:
+                _rt = app.state._task_approval_runtime
+                app.state._task_approval_runtime = None
+                app.state.task_approval_verifier = None
+                app.state._owns_task_approval_runtime = False
+                if _rt is not None:
+                    _rt.close()
+            raise
+        app.state.task_service = _owned_service
+        app.state._owns_task_service = True
 
     return app
 
