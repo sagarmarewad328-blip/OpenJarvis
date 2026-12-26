@@ -119,6 +119,14 @@ TaskOutcome = Literal[
     "cancelled",
     "rejected",
 ]
+ApprovalStatus = Literal[
+    "pending",
+    "approved",
+    "rejected",
+    "expired",
+    "cancelled",
+    "unavailable",
+]
 
 
 def _safe_code(value: Any, fallback: str) -> str:
@@ -164,6 +172,32 @@ class TaskServiceResult(BaseModel):
     def validate_error_code(cls, value: Optional[str]) -> Optional[str]:
         if value is not None and not _SAFE_CODE.fullmatch(value):
             raise ValueError("error_code must be a lowercase safe identifier")
+        return value
+
+
+class PendingApprovalView(BaseModel):
+    """Sanitized approval status and request metadata for clients.
+
+    Never exposes ``tool_arguments``, signing keys, signatures, or nonces.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    task_id: str
+    status: TaskStatus
+    approval_status: ApprovalStatus
+    plan_digest: Optional[str] = None
+    agent_id: Optional[str] = None
+    approval_step_ids: Tuple[str, ...] = Field(default_factory=tuple)
+    created_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+    snapshot: TaskSnapshot
+
+    @field_validator("plan_digest")
+    @classmethod
+    def validate_digest(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not _SAFE_DIGEST.fullmatch(value):
+            raise ValueError("plan_digest must be a 64-char lowercase SHA-256 hex")
         return value
 
 
@@ -990,6 +1024,7 @@ class TaskService:
         self._active_runs: dict[str, tuple[TaskExecutor, threading.Event]] = {}
         self._pending_plans: OrderedDict[str, _PendingPlanEntry] = OrderedDict()
         self._resuming_task_ids: set[str] = set()
+        self._approval_claims: set[str] = set()
         self._cancelled_during_resume: set[str] = set()
         self._in_flight_count = 0
         self._in_flight_threads: dict[int, int] = {}
@@ -1807,6 +1842,7 @@ class TaskService:
         *,
         agent_id: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
+        _approval_claimed: bool = False,
     ) -> TaskServiceResult:
 
         if not _is_valid_ident(task_id):
@@ -1848,7 +1884,11 @@ class TaskService:
         with self._lock:
             if self._closed:
                 raise TaskServiceError("service_closed", "TaskService is closed")
-            if task_id in self._resuming_task_ids or task_id in self._active_runs:
+            if (
+                task_id in self._resuming_task_ids
+                or (not _approval_claimed and task_id in self._approval_claims)
+                or task_id in self._active_runs
+            ):
                 return TaskServiceResult(
                     outcome="rejected",
                     error_code="task_already_running",
@@ -2354,13 +2394,523 @@ class TaskService:
                 self._resuming_task_ids.discard(task_id)
                 self._cancelled_during_resume.discard(task_id)
 
+    def _validate_pending_snapshot(
+        self,
+        entry: _PendingPlanEntry,
+        snapshot: TaskSnapshot,
+        stored_digest: str,
+    ) -> Optional[str]:
+        """Return an error code if persisted state diverges from *entry*, else ``None``."""
+        if (
+            not stored_digest
+            or not _SAFE_DIGEST.fullmatch(stored_digest)
+            or not hmac.compare_digest(
+                stored_digest.encode("ascii"),
+                entry.plan_digest.encode("ascii"),
+            )
+        ):
+            return "plan_digest_mismatch"
+        try:
+            exec_task = _deserialize_task_from_entry(entry)
+        except Exception:
+            return "pending_plan_corrupt"
+        expected_req = _sanitize_text(entry.user_request, limit=8192)
+        cached_topology = [
+            (
+                step.step_id,
+                step.tool_name,
+                tuple(step.depends_on),
+                _sanitize_text(step.expected_outcome, limit=4096),
+            )
+            for step in exec_task.plan.steps
+        ]
+        stored_topology = [
+            (
+                step.step_id,
+                step.tool_name,
+                tuple(step.depends_on),
+                step.expected_outcome,
+            )
+            for step in snapshot.steps
+        ]
+        stored_awaiting_ids = {
+            step.step_id
+            for step in snapshot.steps
+            if step.status is StepStatus.AWAITING_APPROVAL
+        }
+        has_non_pending_step = any(
+            step.status is not StepStatus.PENDING
+            for step in snapshot.steps
+            if step.step_id not in stored_awaiting_ids
+        )
+        if (
+            snapshot.user_request != expected_req
+            or stored_topology != cached_topology
+            or stored_awaiting_ids != set(entry.approval_step_ids)
+            or has_non_pending_step
+        ):
+            return "plan_mismatch"
+        return None
+
+    def get_pending_approval(self, task_id: str) -> Optional[PendingApprovalView]:
+        """Return sanitized approval request metadata for *task_id*, or ``None``."""
+        busy = self._enter_in_flight()
+        if busy is not None:
+            raise TaskServiceError("service_busy", "Maximum concurrent task limit reached")
+        try:
+            if not _is_valid_ident(task_id):
+                raise ValueError("task_id must be a valid identifier")
+            state = self._store.get_state(task_id)
+            if state is None:
+                return None
+            snapshot, _version, stored_digest = state
+            if snapshot.status is TaskStatus.CANCELLED:
+                return PendingApprovalView(
+                    task_id=task_id,
+                    status=snapshot.status,
+                    approval_status="cancelled",
+                    plan_digest=stored_digest or None,
+                    snapshot=snapshot,
+                )
+            if (
+                snapshot.status is TaskStatus.FAILED
+                and snapshot.error_code == "approval_rejected"
+            ):
+                return PendingApprovalView(
+                    task_id=task_id,
+                    status=snapshot.status,
+                    approval_status="rejected",
+                    plan_digest=stored_digest or None,
+                    snapshot=snapshot,
+                )
+            if snapshot.status is TaskStatus.COMPLETED:
+                return PendingApprovalView(
+                    task_id=task_id,
+                    status=snapshot.status,
+                    approval_status="approved",
+                    plan_digest=stored_digest or None,
+                    snapshot=snapshot,
+                )
+            if snapshot.status is not TaskStatus.AWAITING_APPROVAL:
+                return PendingApprovalView(
+                    task_id=task_id,
+                    status=snapshot.status,
+                    approval_status="unavailable",
+                    plan_digest=stored_digest or None,
+                    snapshot=snapshot,
+                )
+
+            now_utc = self._now_utc()
+            mono_now = self._now_monotonic()
+            with self._lock:
+                entry = self._pending_plans.get(task_id)
+                if entry is not None and entry.is_expired(
+                    mono_now=mono_now, utc_now=now_utc
+                ):
+                    del self._pending_plans[task_id]
+                    expired = True
+                    entry = None
+                else:
+                    expired = False
+            if expired:
+                return PendingApprovalView(
+                    task_id=task_id,
+                    status=snapshot.status,
+                    approval_status="expired",
+                    plan_digest=stored_digest or None,
+                    snapshot=snapshot,
+                )
+            if entry is None:
+                return PendingApprovalView(
+                    task_id=task_id,
+                    status=snapshot.status,
+                    approval_status="unavailable",
+                    plan_digest=stored_digest or None,
+                    snapshot=snapshot,
+                )
+            mismatch = self._validate_pending_snapshot(entry, snapshot, stored_digest)
+            if mismatch is not None:
+                with self._lock:
+                    self._pending_plans.pop(task_id, None)
+                return PendingApprovalView(
+                    task_id=task_id,
+                    status=snapshot.status,
+                    approval_status="unavailable",
+                    plan_digest=stored_digest or None,
+                    snapshot=snapshot,
+                )
+            return PendingApprovalView(
+                task_id=task_id,
+                status=snapshot.status,
+                approval_status="pending",
+                plan_digest=entry.plan_digest,
+                agent_id=entry.agent_id,
+                approval_step_ids=entry.approval_step_ids,
+                created_at=entry.created_at,
+                expires_at=entry.expires_at,
+                snapshot=snapshot,
+            )
+        finally:
+            self._exit_in_flight()
+
+    def reject_task(
+        self,
+        task_id: str,
+        *,
+        approver_id: str,
+        reason: Optional[str] = None,
+    ) -> TaskServiceResult:
+        """Persistently reject an ``AWAITING_APPROVAL`` task without executing tools."""
+        busy = self._enter_in_flight()
+        if busy is not None:
+            return busy
+        try:
+            if not _is_valid_ident(task_id):
+                return TaskServiceResult(
+                    outcome="rejected",
+                    error_code="invalid_task_id",
+                    error_message="task_id must be a valid printable identifier",
+                )
+            try:
+                clean_approver = _validate_identifier(
+                    approver_id, "approver_id", max_len=MAX_APPROVER_ID_CHARS
+                )
+            except ValueError:
+                return TaskServiceResult(
+                    outcome="rejected",
+                    error_code="invalid_approver_id",
+                    error_message="approver_id must be a valid printable identifier",
+                )
+            safe_reason = ""
+            if reason is not None:
+                if type(reason) is not str:
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        error_code="invalid_request",
+                        error_message="rejection reason must be a string",
+                    )
+                safe_reason = _sanitize_text(reason.strip(), limit=256)
+
+            with self._lock:
+                if self._closed:
+                    raise TaskServiceError("service_closed", "TaskService is closed")
+                if (
+                    task_id in self._resuming_task_ids
+                    or task_id in self._approval_claims
+                    or task_id in self._active_runs
+                ):
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        error_code="task_already_running",
+                        error_message="Task is already being resumed or executed",
+                    )
+                self._pending_plans.pop(task_id, None)
+                self._resuming_task_ids.add(task_id)
+
+            try:
+                try:
+                    state = self._store.get_state(task_id)
+                except TaskStoreError as exc:
+                    return self._handle_store_conflict(task_id, exc, plan_digest=None)
+                if state is None:
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        error_code="task_not_found",
+                        error_message="Task does not exist in store",
+                    )
+                snapshot, version, stored_digest = state
+                if snapshot.status is TaskStatus.CANCELLED:
+                    return TaskServiceResult(
+                        outcome="cancelled",
+                        snapshot=snapshot,
+                        plan_digest=stored_digest or None,
+                    )
+                if snapshot.status is not TaskStatus.AWAITING_APPROVAL:
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        snapshot=snapshot,
+                        plan_digest=stored_digest or None,
+                        error_code="invalid_state",
+                        error_message=(
+                            f"Task in state {snapshot.status.value} cannot be rejected"
+                        ),
+                    )
+
+                msg = f"Approval rejected by {clean_approver}"
+                if safe_reason:
+                    msg = f"{msg}: {safe_reason}"
+                safe_msg = _sanitize_text(msg, limit=512)
+
+                plan_id = f"plan_{task_id}"
+                # Load exact plan_id via snapshot? SQLiteTaskStore enforces plan_id immutability,
+                # so read it from a minimal mirror using the entry if present or store helper.
+                stored_plan_id = self._store.get_plan_id(task_id)
+                if stored_plan_id is None:
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        error_code="task_not_found",
+                        error_message="Task does not exist in store",
+                    )
+                plan_id = stored_plan_id
+
+                mirror_steps = tuple(
+                    TaskStep(
+                        step_id=s.step_id,
+                        tool_name=s.tool_name,
+                        tool_arguments={},
+                        depends_on=tuple(s.depends_on),
+                        expected_outcome=s.expected_outcome,
+                        status=s.status,
+                        error_code=s.error_code,
+                        error_message=s.error_message,
+                        verification_status=s.verification_status,
+                        created_at=snapshot.created_at,
+                        updated_at=snapshot.updated_at,
+                    )
+                    for s in snapshot.steps
+                )
+                mirror = Task(
+                    task_id=task_id,
+                    user_request=snapshot.user_request,
+                    plan=TaskPlan(
+                        plan_id=plan_id,
+                        steps=mirror_steps,
+                        created_at=snapshot.created_at,
+                    ),
+                    status=TaskStatus.AWAITING_APPROVAL,
+                    error_code=snapshot.error_code,
+                    error_message=snapshot.error_message,
+                    verification_status=snapshot.verification_status,
+                    created_at=snapshot.created_at,
+                    updated_at=snapshot.updated_at,
+                )
+                for m_step in mirror.plan.steps:
+                    if m_step.status is StepStatus.AWAITING_APPROVAL:
+                        m_step.error_code = "approval_rejected"
+                        m_step.error_message = safe_msg
+                        m_step.transition(StepStatus.FAILED)
+                mirror.error_code = "approval_rejected"
+                mirror.error_message = safe_msg
+                mirror.transition(TaskStatus.FAILED)
+                try:
+                    saved = self._store.save_state(mirror, expected_version=version)
+                except TaskStoreError as exc:
+                    return self._handle_store_conflict(
+                        task_id, exc, plan_digest=stored_digest or None
+                    )
+                return TaskServiceResult(
+                    outcome="rejected",
+                    snapshot=saved,
+                    plan_digest=stored_digest or None,
+                    error_code="approval_rejected",
+                    error_message=saved.error_message,
+                )
+            finally:
+                with self._lock:
+                    self._resuming_task_ids.discard(task_id)
+        finally:
+            self._exit_in_flight()
+
+    def approve_and_resume(
+        self,
+        task_id: str,
+        *,
+        approver_id: str,
+        approval_runtime: Any,
+    ) -> TaskServiceResult:
+        """Sign an approval strictly in-backend and immediately resume *task_id* once.
+
+        Revokes the issued approval record in ``finally`` if it was not consumed
+        (e.g. concurrent cancellation, expiry, or revalidation failure).
+        """
+        busy = self._enter_in_flight()
+        if busy is not None:
+            return busy
+        try:
+            if not _is_valid_ident(task_id):
+                return TaskServiceResult(
+                    outcome="rejected",
+                    error_code="invalid_task_id",
+                    error_message="task_id must be a valid printable identifier",
+                )
+            try:
+                clean_approver = _validate_identifier(
+                    approver_id, "approver_id", max_len=MAX_APPROVER_ID_CHARS
+                )
+            except ValueError:
+                return TaskServiceResult(
+                    outcome="rejected",
+                    error_code="invalid_approver_id",
+                    error_message="approver_id must be a valid printable identifier",
+                )
+            if (
+                approval_runtime is None
+                or not callable(getattr(approval_runtime, "issue_approval", None))
+                or not callable(getattr(approval_runtime, "revoke_approval", None))
+            ):
+                return TaskServiceResult(
+                    outcome="rejected",
+                    error_code="approval_verifier_required",
+                    error_message="Task approval signing runtime is not configured",
+                )
+
+            now_utc = self._now_utc()
+            mono_now = self._now_monotonic()
+            with self._lock:
+                if self._closed:
+                    raise TaskServiceError("service_closed", "TaskService is closed")
+                if (
+                    task_id in self._resuming_task_ids
+                    or task_id in self._approval_claims
+                    or task_id in self._active_runs
+                ):
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        error_code="task_already_running",
+                        error_message="Task is already being approved, resumed, or executed",
+                    )
+                entry = self._pending_plans.get(task_id)
+                if entry is None:
+                    self._prune_expired_locked(mono_now=mono_now, utc_now=now_utc)
+                    missing_reason = "pending_plan_unavailable"
+                elif entry.is_expired(mono_now=mono_now, utc_now=now_utc):
+                    del self._pending_plans[task_id]
+                    self._prune_expired_locked(mono_now=mono_now, utc_now=now_utc)
+                    missing_reason = "pending_plan_expired"
+                else:
+                    missing_reason = ""
+                    self._approval_claims.add(task_id)
+
+            if missing_reason:
+                try:
+                    latest = self._store.get_snapshot(task_id)
+                except TaskStoreError as exc:
+                    return self._handle_store_conflict(task_id, exc, plan_digest=None)
+                if latest is None:
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        error_code="task_not_found",
+                        error_message="Task does not exist in store",
+                    )
+                if latest.status is TaskStatus.CANCELLED:
+                    return TaskServiceResult(outcome="cancelled", snapshot=latest)
+                if latest.status is not TaskStatus.AWAITING_APPROVAL:
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        snapshot=latest,
+                        error_code="invalid_state",
+                        error_message=(
+                            f"Task in state {latest.status.value} cannot be approved"
+                        ),
+                    )
+                msg = (
+                    "Pending plan cache entry has expired; re-submit the task"
+                    if missing_reason == "pending_plan_expired"
+                    else "Pending plan is no longer cached in memory; re-submit the task"
+                )
+                return TaskServiceResult(
+                    outcome="rejected",
+                    snapshot=latest,
+                    error_code=missing_reason,
+                    error_message=msg,
+                )
+
+            assert entry is not None
+            signed_record: Optional[ApprovalRecord] = None
+            try:
+                try:
+                    state = self._store.get_state(task_id)
+                except TaskStoreError as exc:
+                    return self._handle_store_conflict(
+                        task_id, exc, plan_digest=entry.plan_digest
+                    )
+                if state is None:
+                    with self._lock:
+                        self._pending_plans.pop(task_id, None)
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        error_code="task_not_found",
+                        error_message="Task does not exist in store",
+                    )
+                snapshot, _version, stored_digest = state
+                if snapshot.status is TaskStatus.CANCELLED:
+                    with self._lock:
+                        self._pending_plans.pop(task_id, None)
+                    return TaskServiceResult(
+                        outcome="cancelled",
+                        snapshot=snapshot,
+                        plan_digest=entry.plan_digest,
+                    )
+                if snapshot.status is not TaskStatus.AWAITING_APPROVAL:
+                    with self._lock:
+                        self._pending_plans.pop(task_id, None)
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        snapshot=snapshot,
+                        plan_digest=entry.plan_digest,
+                        error_code="invalid_state",
+                        error_message=(
+                            f"Task in state {snapshot.status.value} cannot be approved"
+                        ),
+                    )
+                mismatch = self._validate_pending_snapshot(
+                    entry, snapshot, stored_digest
+                )
+                if mismatch is not None:
+                    with self._lock:
+                        self._pending_plans.pop(task_id, None)
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        snapshot=snapshot,
+                        plan_digest=entry.plan_digest,
+                        error_code=mismatch,
+                        error_message="Stored task plan did not match cached pending plan",
+                    )
+
+                try:
+                    signed_record = approval_runtime.issue_approval(
+                        task_id=task_id,
+                        plan_digest=entry.plan_digest,
+                        agent_id=entry.agent_id,
+                        approver_id=clean_approver,
+                        expires_at=entry.expires_at,
+                        now=self._now_utc(),
+                    )
+                except Exception as exc:
+                    err_code = _safe_code(getattr(exc, "code", None), "approval_signing_error")
+                    return TaskServiceResult(
+                        outcome="rejected",
+                        snapshot=snapshot,
+                        plan_digest=entry.plan_digest,
+                        approval_step_ids=entry.approval_step_ids,
+                        error_code=err_code,
+                        error_message=_sanitize_text(str(exc), limit=512),
+                    )
+
+                return self._resume_task_in_flight(
+                    task_id,
+                    signed_record,
+                    agent_id=entry.agent_id,
+                    _approval_claimed=True,
+                )
+            finally:
+                if signed_record is not None:
+                    try:
+                        approval_runtime.revoke_approval(signed_record)
+                    except Exception:
+                        pass
+                with self._lock:
+                    self._approval_claims.discard(task_id)
+        finally:
+            self._exit_in_flight()
+
     def cancel_task(self, task_id: str) -> Optional[TaskSnapshot]:
         """Request cancellation for an active/resuming/pending run, or cancel a stored task."""
         if not _is_valid_ident(task_id):
             raise ValueError("task_id must be a valid identifier")
         with self._lock:
             self._pending_plans.pop(task_id, None)
-            if task_id in self._resuming_task_ids:
+            if task_id in self._resuming_task_ids or task_id in self._approval_claims:
                 self._cancelled_during_resume.add(task_id)
             active = self._active_runs.get(task_id)
         if active is not None:
@@ -2422,6 +2972,7 @@ class TaskService:
 
 
 __all__ = [
+    "ApprovalStatus",
     "DEFAULT_MAX_CONCURRENT_TASKS",
     "DEFAULT_MAX_PENDING_PLANS",
     "DEFAULT_PENDING_PLAN_TTL_SECONDS",
@@ -2430,6 +2981,7 @@ __all__ = [
     "MAX_PENDING_PLANS_LIMIT",
     "MAX_PENDING_PLAN_TTL_SECONDS",
     "MAX_TASK_TIMEOUT_SECONDS",
+    "PendingApprovalView",
     "TaskOutcome",
     "TaskService",
     "TaskServiceError",

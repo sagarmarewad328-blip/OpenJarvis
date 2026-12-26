@@ -21,21 +21,32 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import os
 import re
+import secrets
 import stat
 import threading
+from collections.abc import Iterable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from openjarvis.tasks.approval import (
     DEFAULT_MAX_CLOCK_SKEW_SECONDS,
+    MAX_AGENT_ID_CHARS,
+    MAX_APPROVAL_ID_CHARS,
     MAX_APPROVAL_TTL_SECONDS,
     MAX_APPROVER_ID_CHARS,
     MIN_SIGNING_KEY_BYTES,
+    ApprovalRecord,
     _has_control_chars,
     _is_strict_int,
+    _validate_aware_utc,
     _validate_identifier,
+    _validate_signing_key,
+    sign_approval_record,
 )
 from openjarvis.tasks.approval_store import (
     PersistentHMACApprovalVerifier,
@@ -343,20 +354,61 @@ def load_task_approval_key(
 
 
 class TaskApprovalRuntime:
-    """Owns a ``SQLiteTaskApprovalStore`` and ``PersistentHMACApprovalVerifier``."""
+    """Owns a ``SQLiteTaskApprovalStore`` and ``PersistentHMACApprovalVerifier``.
+
+    When initialized with ``signing_key`` and ``trusted_approvers``, also
+    supports backend-only signing of explicit user approvals without ever
+    exposing the signing key material. The key buffer is zeroed on ``close()``.
+    """
 
     def __init__(
         self,
         *,
         store: SQLiteTaskApprovalStore,
         verifier: PersistentHMACApprovalVerifier,
+        signing_key: Optional[bytes] = None,
+        trusted_approvers: Optional[Iterable[str]] = None,
+        max_ttl_seconds: int = MAX_APPROVAL_TTL_SECONDS,
     ) -> None:
         if not isinstance(store, SQLiteTaskApprovalStore):
             raise TypeError("store must be a SQLiteTaskApprovalStore instance")
         if not isinstance(verifier, PersistentHMACApprovalVerifier):
             raise TypeError("verifier must be a PersistentHMACApprovalVerifier instance")
+        if not _is_strict_int(max_ttl_seconds) or not (
+            1 <= max_ttl_seconds <= MAX_APPROVAL_TTL_SECONDS
+        ):
+            raise ValueError(
+                f"max_ttl_seconds must be an integer in 1..{MAX_APPROVAL_TTL_SECONDS}"
+            )
+        key_buf: Optional[bytearray] = None
+        approvers: frozenset[str] = frozenset()
+        if signing_key is not None:
+            key_buf = bytearray(_validate_signing_key(signing_key))
+            if trusted_approvers is None or isinstance(
+                trusted_approvers, (str, bytes, bytearray)
+            ):
+                raise ValueError(
+                    "trusted_approvers must be provided when signing_key is configured"
+                )
+            approvers = frozenset(
+                _validate_identifier(a, "approver_id", max_len=MAX_APPROVER_ID_CHARS)
+                for a in trusted_approvers
+            )
+            if not approvers:
+                raise ValueError("trusted_approvers must not be empty")
+        elif trusted_approvers is not None:
+            if isinstance(trusted_approvers, (str, bytes, bytearray)):
+                raise TypeError("trusted_approvers must be an iterable of approver IDs")
+            approvers = frozenset(
+                _validate_identifier(a, "approver_id", max_len=MAX_APPROVER_ID_CHARS)
+                for a in trusted_approvers
+            )
+
         self._store = store
         self.verifier = verifier
+        self._signing_key_buf = key_buf
+        self._trusted_approvers = approvers
+        self._max_ttl_seconds = max_ttl_seconds
         self._lock = threading.Lock()
         self._closed = False
 
@@ -368,12 +420,106 @@ class TaskApprovalRuntime:
         with self._lock:
             return self._closed
 
+    def is_trusted_approver(self, approver_id: str) -> bool:
+        """Return ``True`` if *approver_id* is a valid configured trusted approver."""
+        try:
+            clean = _validate_identifier(
+                approver_id, "approver_id", max_len=MAX_APPROVER_ID_CHARS
+            )
+        except ValueError:
+            return False
+        encoded = clean.encode("utf-8")
+        return any(
+            hmac.compare_digest(encoded, candidate.encode("utf-8"))
+            for candidate in self._trusted_approvers
+        )
+
+    def issue_approval(
+        self,
+        *,
+        task_id: str,
+        plan_digest: str,
+        agent_id: str,
+        approver_id: str,
+        expires_at: datetime,
+        now: Optional[datetime] = None,
+    ) -> ApprovalRecord:
+        """Sign and persist a pending approval record strictly inside the backend."""
+        clean_task_id = _validate_identifier(task_id, "task_id", max_len=128)
+        clean_agent_id = _validate_identifier(
+            agent_id, "agent_id", max_len=MAX_AGENT_ID_CHARS
+        )
+        clean_approver_id = _validate_identifier(
+            approver_id, "approver_id", max_len=MAX_APPROVER_ID_CHARS
+        )
+        if not self.is_trusted_approver(clean_approver_id):
+            raise _runtime_error(
+                "untrusted_approver",
+                "Authenticated user is not a trusted approver",
+            )
+        real_now = datetime.now(timezone.utc)
+        issued_at = (
+            real_now
+            if now is None
+            else max(real_now, _validate_aware_utc(now, "now"))
+        )
+        utc_expires = _validate_aware_utc(expires_at, "expires_at")
+        max_expires = issued_at + timedelta(seconds=self._max_ttl_seconds)
+        effective_expires = min(utc_expires, max_expires)
+        if effective_expires <= issued_at:
+            raise _runtime_error(
+                "expired",
+                "Approval request has expired before signing",
+            )
+
+        suffix = secrets.token_hex(6)
+        candidate_id = f"apr_{clean_task_id}_{suffix}"
+        if len(candidate_id) <= MAX_APPROVAL_ID_CHARS:
+            approval_id = candidate_id
+        else:
+            task_hash = hashlib.sha256(clean_task_id.encode("utf-8")).hexdigest()[:24]
+            approval_id = f"apr_{task_hash}_{secrets.token_hex(8)}"
+
+        nonce = secrets.token_urlsafe(24)
+
+        with self._lock:
+            if self._closed or self._signing_key_buf is None:
+                raise _runtime_error(
+                    "signing_unavailable",
+                    "Task approval signing runtime is closed or unavailable",
+                )
+            key_bytes = bytes(self._signing_key_buf)
+
+        record = sign_approval_record(
+            signing_key=key_bytes,
+            approval_id=approval_id,
+            plan_digest=plan_digest,
+            agent_id=clean_agent_id,
+            approver_id=clean_approver_id,
+            issued_at=issued_at,
+            expires_at=effective_expires,
+            nonce=nonce,
+        )
+        self._store.record_pending(record, now=issued_at)
+        return record
+
+    def revoke_approval(self, record: ApprovalRecord) -> bool:
+        """Best-effort revoke an unconsumed approval record; no-op if consumed."""
+        with self._lock:
+            if self._closed:
+                return False
+        return self._store.revoke(record.nonce, approval_id=record.approval_id)
+
     def close(self) -> None:
-        """Idempotently close the owned SQLite approval store."""
+        """Zero signing key material and idempotently close the approval store."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
+            if self._signing_key_buf is not None:
+                for idx in range(len(self._signing_key_buf)):
+                    self._signing_key_buf[idx] = 0
+                self._signing_key_buf = None
             self._store.close()
 
     def __enter__(self) -> "TaskApprovalRuntime":
@@ -472,7 +618,13 @@ def build_task_approval_runtime(config: Any) -> TaskApprovalRuntime:
             max_ttl_seconds=max_ttl,
             require_persisted=require_persisted,
         )
-        return TaskApprovalRuntime(store=store, verifier=verifier)
+        return TaskApprovalRuntime(
+            store=store,
+            verifier=verifier,
+            signing_key=signing_key,
+            trusted_approvers=trusted_approvers,
+            max_ttl_seconds=max_ttl,
+        )
     except TaskApprovalRuntimeError:
         if store is not None:
             store.close()

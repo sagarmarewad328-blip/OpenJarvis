@@ -1122,6 +1122,30 @@ class SQLiteTaskStore:
                     "Failed to retrieve task version",
                 ) from None
 
+    def get_plan_id(self, task_id: str) -> Optional[str]:
+        """Return the immutable stored ``plan_id`` for *task_id*, or ``None``."""
+        if not _is_valid_ident(task_id):
+            raise ValueError("task_id must be a valid identifier")
+        with self._db_lock:
+            self._ensure_open_locked()
+            try:
+                row = self._conn.execute(
+                    "SELECT plan_id FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if not _is_valid_ident(row[0]):
+                    raise TaskStoreError("schema_error", "Stored task plan_id is invalid")
+                return row[0]
+            except TaskStoreError:
+                raise
+            except sqlite3.Error:
+                raise TaskStoreError(
+                    "task_store_error",
+                    "Failed to retrieve task plan_id",
+                ) from None
+
     def get_plan_digest(self, task_id: str) -> Optional[str]:
         """Return the stored plan digest for *task_id*, or ``None`` if absent."""
         if not _is_valid_ident(task_id):

@@ -432,6 +432,8 @@ def test_task_routes_auth_crud_approval_resume_cancel_and_no_leakage(
         enable_approval=True,
         key=key,
     )
+    from openjarvis.server.task_routes import AuthenticatedUser
+
     app = create_app(
         engine,
         "test-model",
@@ -439,6 +441,7 @@ def test_task_routes_auth_crud_approval_resume_cancel_and_no_leakage(
         bus=EventBus(record_history=False),
         capability_policy=_policy({"agent-1": {Capability.CODE_EXECUTE}}),
         rate_limiter=_limiter(),
+        approval_user_resolver=lambda _req: AuthenticatedUser(user_id="owner"),
         api_key=api_key,
     )
     headers = {"Authorization": f"Bearer {api_key}"}
@@ -559,7 +562,7 @@ def test_task_routes_auth_crud_approval_resume_cancel_and_no_leakage(
                 json={"approval_record": untrusted.model_dump(mode="json")},
             )
             assert r_untrusted.status_code == 403
-            assert r_untrusted.json()["error_code"] == "untrusted_approver"
+            assert "does not belong" in r_untrusted.json()["detail"]
 
             # Valid approval -> 200 completed.
             r_resumed = client.post(

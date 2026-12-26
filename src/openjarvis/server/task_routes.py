@@ -8,6 +8,7 @@ plans, tools, arguments, or clocks.
 from __future__ import annotations
 
 import functools
+import hmac
 from datetime import datetime, timezone
 from typing import Any, Dict, Literal, Optional
 
@@ -23,7 +24,9 @@ from openjarvis.tasks.approval import (
     MAX_NONCE_CHARS,
     MIN_NONCE_CHARS,
     ApprovalRecord,
+    _validate_identifier,
 )
+from openjarvis.tasks.approval_runtime import TaskApprovalRuntime
 from openjarvis.tasks.models import TaskStatus
 from openjarvis.tasks.service import (
     TaskService,
@@ -65,8 +68,33 @@ _UNAVAILABLE_CODES = frozenset(
         "service_busy",
         "service_closed",
         "approval_verifier_required",
+        "signing_unavailable",
     }
 )
+
+
+class AuthenticatedUser(BaseModel):
+    """Individual authenticated user identity returned by ``approval_user_resolver``.
+
+    A shared API key alone must never be mapped to an individual user identity.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    user_id: str = Field(min_length=1, max_length=MAX_APPROVER_ID_CHARS)
+
+    @field_validator("user_id", mode="before")
+    @classmethod
+    def check_user_id(cls, value: Any) -> str:
+        return _validate_identifier(value, "user_id", max_len=MAX_APPROVER_ID_CHARS)
+
+
+class TaskDecisionRequest(BaseModel):
+    """Strict approve/reject body; caller signatures, digests, and approvers are forbidden."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    reason: Optional[str] = Field(default=None, max_length=256)
 
 
 class TaskSubmitRequest(BaseModel):
@@ -162,6 +190,50 @@ def _get_task_service(request: Request) -> TaskService:
     if not isinstance(svc, TaskService) or svc.is_closed:
         raise HTTPException(status_code=503, detail="Task service is not enabled")
     return svc
+
+
+def _resolve_authenticated_user(request: Request) -> AuthenticatedUser:
+    resolver = getattr(request.app.state, "approval_user_resolver", None)
+    if resolver is None or not callable(resolver):
+        raise HTTPException(
+            status_code=503,
+            detail="Authenticated user identity provider is not configured",
+        )
+    try:
+        user = resolver(request)
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticated user identity required",
+        ) from None
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticated user identity required",
+        )
+    if not isinstance(user, AuthenticatedUser):
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticated user identity is invalid",
+        )
+    return user
+
+
+def _require_trusted_approver(
+    request: Request, user: AuthenticatedUser
+) -> TaskApprovalRuntime:
+    runtime = getattr(request.app.state, "_task_approval_runtime", None)
+    if not isinstance(runtime, TaskApprovalRuntime) or runtime.is_closed:
+        raise HTTPException(
+            status_code=503,
+            detail="Task approval runtime is not configured",
+        )
+    if not runtime.is_trusted_approver(user.user_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated user is not a trusted approver",
+        )
+    return runtime
 
 
 def _validate_task_id(task_id: str) -> str:
@@ -261,6 +333,105 @@ async def get_task_route(task_id: str, request: Request) -> Dict[str, Any]:
     return snapshot.model_dump(mode="json")
 
 
+@tasks_router.get("/{task_id}/approval")
+async def get_task_approval_route(task_id: str, request: Request) -> Dict[str, Any]:
+    """Retrieve sanitized approval request metadata for an awaiting task."""
+    svc = _get_task_service(request)
+    clean_id = _validate_task_id(task_id)
+    user = _resolve_authenticated_user(request)
+    _require_trusted_approver(request, user)
+    try:
+        view = await anyio.to_thread.run_sync(svc.get_pending_approval, clean_id)
+    except TaskServiceError as exc:
+        if exc.code in {"service_closed", "service_busy"}:
+            raise HTTPException(status_code=503, detail="Task service unavailable") from None
+        raise HTTPException(status_code=500, detail="Task service error") from None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid task_id") from None
+    except TaskStoreError as exc:
+        raise _handle_store_error(exc) from None
+    if view is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return view.model_dump(mode="json")
+
+
+@tasks_router.post("/{task_id}/approve")
+async def approve_task_route(
+    task_id: str,
+    req: TaskDecisionRequest,
+    request: Request,
+) -> JSONResponse:
+    """Explicitly approve a pending task via backend-only HMAC signing and resume once."""
+    svc = _get_task_service(request)
+    clean_id = _validate_task_id(task_id)
+    user = _resolve_authenticated_user(request)
+    runtime = _require_trusted_approver(request, user)
+    try:
+        result = await anyio.to_thread.run_sync(
+            functools.partial(
+                svc.approve_and_resume,
+                clean_id,
+                approver_id=user.user_id,
+                approval_runtime=runtime,
+            )
+        )
+    except TaskServiceError as exc:
+        if exc.code in {"service_closed", "service_busy"}:
+            raise HTTPException(status_code=503, detail="Task service unavailable") from None
+        raise HTTPException(status_code=500, detail="Task service error") from None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid approval request") from None
+    except TaskStoreError as exc:
+        raise _handle_store_error(exc) from None
+    return _result_response(result, is_resume=True)
+
+
+@tasks_router.post("/{task_id}/reject")
+async def reject_task_route(
+    task_id: str,
+    req: TaskDecisionRequest,
+    request: Request,
+) -> JSONResponse:
+    """Persistently reject an ``AWAITING_APPROVAL`` task without executing any tools."""
+    svc = _get_task_service(request)
+    clean_id = _validate_task_id(task_id)
+    user = _resolve_authenticated_user(request)
+    _require_trusted_approver(request, user)
+    try:
+        result = await anyio.to_thread.run_sync(
+            functools.partial(
+                svc.reject_task,
+                clean_id,
+                approver_id=user.user_id,
+                reason=req.reason,
+            )
+        )
+    except TaskServiceError as exc:
+        if exc.code in {"service_closed", "service_busy"}:
+            raise HTTPException(status_code=503, detail="Task service unavailable") from None
+        raise HTTPException(status_code=500, detail="Task service error") from None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid rejection request") from None
+    except TaskStoreError as exc:
+        raise _handle_store_error(exc) from None
+    status_code = 200
+    if result.outcome == "rejected":
+        code = result.error_code or ""
+        if code == "approval_rejected":
+            status_code = 200
+        elif code == "task_not_found":
+            status_code = 404
+        elif code in _UNAVAILABLE_CODES:
+            status_code = 503
+        elif code in _CONFLICT_CODES:
+            status_code = 409
+        elif code in _BAD_REQUEST_CODES:
+            status_code = 400
+        else:
+            status_code = 403
+    return JSONResponse(content=result.model_dump(mode="json"), status_code=status_code)
+
+
 @tasks_router.post("/{task_id}/resume")
 async def resume_task_route(
     task_id: str,
@@ -275,10 +446,20 @@ async def resume_task_route(
             status_code=503,
             detail="Task approval verifier is not configured",
         )
+    user = _resolve_authenticated_user(request)
+    _require_trusted_approver(request, user)
     try:
         approval_record = req.approval_record.to_record()
     except (ValidationError, ValueError, TypeError):
         raise HTTPException(status_code=400, detail="Invalid approval_record") from None
+    if not hmac.compare_digest(
+        user.user_id.encode("utf-8"),
+        approval_record.approver_id.encode("utf-8"),
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Approval record does not belong to the authenticated user",
+        )
     try:
         result = await anyio.to_thread.run_sync(
             functools.partial(
@@ -315,4 +496,10 @@ async def cancel_task_route(task_id: str, request: Request) -> Dict[str, Any]:
     return snapshot.model_dump(mode="json")
 
 
-__all__ = ["TaskResumeRequest", "TaskSubmitRequest", "tasks_router"]
+__all__ = [
+    "AuthenticatedUser",
+    "TaskDecisionRequest",
+    "TaskResumeRequest",
+    "TaskSubmitRequest",
+    "tasks_router",
+]

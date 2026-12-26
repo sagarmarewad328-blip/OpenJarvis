@@ -373,6 +373,7 @@ def create_app(
     audit_logger=None,
     task_approval_verifier=None,
     task_approval_store=None,
+    approval_user_resolver=None,
     task_service=None,
     model_pull_provider: ModelPullProvider | None = None,
     api_key: str = "",
@@ -564,6 +565,11 @@ def create_app(
                 )
             if _approval_cfg.enabled:
                 _pending_approval_cfg = _approval_cfg
+    app.state.approval_user_resolver = None
+    if approval_user_resolver is not None:
+        if not callable(approval_user_resolver):
+            raise TypeError("approval_user_resolver must be callable")
+        app.state.approval_user_resolver = approval_user_resolver
     app.state.task_service = None
     app.state._task_service_lock = threading.Lock()
     app.state._owns_task_service = False
