@@ -1311,9 +1311,11 @@ def include_all_routes(app) -> None:
     from openjarvis.server.approval_routes import (
         router as approval_router,  # noqa: PLC0415
     )
+    from openjarvis.server.oidc_auth import oidc_auth_router  # noqa: PLC0415
     from openjarvis.server.task_routes import tasks_router  # noqa: PLC0415
 
     app.include_router(approval_router)
+    app.include_router(oidc_auth_router)
     app.include_router(tasks_router)
     app.include_router(agents_router)
     app.include_router(memory_router)
@@ -1368,6 +1370,7 @@ def include_all_routes(app) -> None:
 
 __all__ = [
     "include_all_routes",
+    "oidc_auth_router",
     "tasks_router",
     "agents_router",
     "memory_router",

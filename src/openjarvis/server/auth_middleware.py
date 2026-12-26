@@ -17,6 +17,16 @@ _WS_AUTH_PROTOCOL = "openjarvis.auth.v1"
 _WS_KEY_PROTOCOL_PREFIX = "openjarvis.key.b64url."
 
 
+def _is_valid_api_key(api_key: object) -> bool:
+    """Return True if *api_key* is a non-empty trimmed string without control chars."""
+    return (
+        type(api_key) is str
+        and bool(api_key.strip())
+        and api_key == api_key.strip()
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key)
+    )
+
+
 def _api_keys_match(presented: str, expected: str) -> bool:
     """Compare API keys as bytes so non-ASCII values do not raise ``TypeError``."""
     try:

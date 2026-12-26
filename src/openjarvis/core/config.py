@@ -1461,6 +1461,22 @@ class TaskApprovalConfig:
 
 
 @dataclass(slots=True)
+class OIDCAuthConfig:
+    """OIDC individual-user identity settings for task approvals (disabled by default)."""
+
+    enabled: bool = False
+    issuer: str = ""
+    audience: str = ""
+    jwks_uri: str = ""
+    header_name: str = "X-OpenJarvis-User-Token"
+    allowed_algorithms: List[str] = field(default_factory=lambda: ["RS256", "ES256"])
+    leeway_seconds: int = 30
+    jwks_cache_ttl_seconds: int = 300
+    require_nonce: bool = True
+    subject_to_approver: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class SecurityConfig:
     """Security guardrails settings."""
 
@@ -1490,6 +1506,7 @@ class SecurityConfig:
     )
     capabilities: CapabilitiesConfig = field(default_factory=CapabilitiesConfig)
     task_approval: TaskApprovalConfig = field(default_factory=TaskApprovalConfig)
+    oidc: OIDCAuthConfig = field(default_factory=OIDCAuthConfig)
 
 
 # ---------------------------------------------------------------------------
@@ -2258,6 +2275,48 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
                     raise ValueError(
                         "[security.task_approval].trusted_approvers must be a list of strings"
                     )
+        if "oidc" in _security_data:
+            _oidc_raw = _security_data["oidc"]
+            if not isinstance(_oidc_raw, dict):
+                raise ValueError("[security.oidc] must be a TOML table")
+            _allowed_oidc_keys = set(OIDCAuthConfig.__dataclass_fields__)
+            _unknown_oidc_keys = sorted(set(_oidc_raw) - _allowed_oidc_keys)
+            if _unknown_oidc_keys:
+                raise ValueError(
+                    "Unknown key(s) in [security.oidc]: "
+                    + ", ".join(_unknown_oidc_keys)
+                )
+            for _bool_key in ("enabled", "require_nonce"):
+                if _bool_key in _oidc_raw and type(_oidc_raw[_bool_key]) is not bool:
+                    raise ValueError(
+                        f"[security.oidc].{_bool_key} must be a boolean"
+                    )
+            for _str_key in ("issuer", "audience", "jwks_uri", "header_name"):
+                if _str_key in _oidc_raw and type(_oidc_raw[_str_key]) is not str:
+                    raise ValueError(
+                        f"[security.oidc].{_str_key} must be a string"
+                    )
+            for _int_key in ("leeway_seconds", "jwks_cache_ttl_seconds"):
+                if _int_key in _oidc_raw and type(_oidc_raw[_int_key]) is not int:
+                    raise ValueError(
+                        f"[security.oidc].{_int_key} must be an integer"
+                    )
+            if "allowed_algorithms" in _oidc_raw:
+                _algs = _oidc_raw["allowed_algorithms"]
+                if not isinstance(_algs, list) or not all(
+                    type(item) is str for item in _algs
+                ):
+                    raise ValueError(
+                        "[security.oidc].allowed_algorithms must be a list of strings"
+                    )
+            if "subject_to_approver" in _oidc_raw:
+                _map = _oidc_raw["subject_to_approver"]
+                if not isinstance(_map, dict) or not all(
+                    type(k) is str and type(v) is str for k, v in _map.items()
+                ):
+                    raise ValueError(
+                        "[security.oidc].subject_to_approver must be a table of strings"
+                    )
         _user_security_keys = set(_security_data)
         if isinstance(_security_data.get("capabilities"), dict):
             _user_security_keys.discard("capabilities")
@@ -2268,6 +2327,11 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
             _user_security_keys.discard("task_approval")
             _user_security_keys.update(
                 f"task_approval.{key}" for key in _security_data["task_approval"]
+            )
+        if isinstance(_security_data.get("oidc"), dict):
+            _user_security_keys.discard("oidc")
+            _user_security_keys.update(
+                f"oidc.{key}" for key in _security_data["oidc"]
             )
         apply_security_profile(cfg.security, cfg.server, overrides=_user_security_keys)
 

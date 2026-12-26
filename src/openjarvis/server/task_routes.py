@@ -338,7 +338,7 @@ async def get_task_approval_route(task_id: str, request: Request) -> Dict[str, A
     """Retrieve sanitized approval request metadata for an awaiting task."""
     svc = _get_task_service(request)
     clean_id = _validate_task_id(task_id)
-    user = _resolve_authenticated_user(request)
+    user = await anyio.to_thread.run_sync(_resolve_authenticated_user, request)
     _require_trusted_approver(request, user)
     try:
         view = await anyio.to_thread.run_sync(svc.get_pending_approval, clean_id)
@@ -364,7 +364,7 @@ async def approve_task_route(
     """Explicitly approve a pending task via backend-only HMAC signing and resume once."""
     svc = _get_task_service(request)
     clean_id = _validate_task_id(task_id)
-    user = _resolve_authenticated_user(request)
+    user = await anyio.to_thread.run_sync(_resolve_authenticated_user, request)
     runtime = _require_trusted_approver(request, user)
     try:
         result = await anyio.to_thread.run_sync(
@@ -395,7 +395,7 @@ async def reject_task_route(
     """Persistently reject an ``AWAITING_APPROVAL`` task without executing any tools."""
     svc = _get_task_service(request)
     clean_id = _validate_task_id(task_id)
-    user = _resolve_authenticated_user(request)
+    user = await anyio.to_thread.run_sync(_resolve_authenticated_user, request)
     _require_trusted_approver(request, user)
     try:
         result = await anyio.to_thread.run_sync(
@@ -446,7 +446,7 @@ async def resume_task_route(
             status_code=503,
             detail="Task approval verifier is not configured",
         )
-    user = _resolve_authenticated_user(request)
+    user = await anyio.to_thread.run_sync(_resolve_authenticated_user, request)
     _require_trusted_approver(request, user)
     try:
         approval_record = req.approval_record.to_record()

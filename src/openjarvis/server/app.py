@@ -24,6 +24,7 @@ from openjarvis.server.analytics_routes import (
     router as analytics_router,
 )
 from openjarvis.server.api_routes import include_all_routes
+from openjarvis.server.auth_middleware import _is_valid_api_key
 from openjarvis.server.comparison import comparison_router
 from openjarvis.server.connectors_router import create_connectors_router
 from openjarvis.server.dashboard import dashboard_router
@@ -566,10 +567,23 @@ def create_app(
             if _approval_cfg.enabled:
                 _pending_approval_cfg = _approval_cfg
     app.state.approval_user_resolver = None
+    _pending_oidc_cfg = None
     if approval_user_resolver is not None:
         if not callable(approval_user_resolver):
             raise TypeError("approval_user_resolver must be callable")
         app.state.approval_user_resolver = approval_user_resolver
+    elif config is not None:
+        from openjarvis.core.config import OIDCAuthConfig
+
+        _sec_cfg_oidc = getattr(config, "security", None)
+        _oidc_cfg = getattr(_sec_cfg_oidc, "oidc", None)
+        if _oidc_cfg is not None:
+            if not isinstance(_oidc_cfg, OIDCAuthConfig):
+                raise RuntimeError("OIDC configuration must be an OIDCAuthConfig")
+            if type(_oidc_cfg.enabled) is not bool:
+                raise RuntimeError("OIDC enabled setting must be a boolean")
+            if _oidc_cfg.enabled:
+                _pending_oidc_cfg = _oidc_cfg
     app.state.task_service = None
     app.state._task_service_lock = threading.Lock()
     app.state._owns_task_service = False
@@ -591,12 +605,7 @@ def create_app(
             if type(_tasks_cfg.enabled) is not bool:
                 raise RuntimeError("Tasks enabled setting must be a boolean")
             if _tasks_cfg.enabled:
-                if (
-                    type(api_key) is not str
-                    or not api_key.strip()
-                    or api_key != api_key.strip()
-                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key)
-                ):
+                if not _is_valid_api_key(api_key):
                     raise RuntimeError(
                         "Tasks API requires a non-empty api_key for authentication"
                     )
@@ -844,9 +853,9 @@ def create_app(
 
             app.add_middleware(AuthMiddleware, api_key=api_key)
         except Exception as exc:
-            if _pending_tasks_cfg is not None:
+            if _pending_tasks_cfg is not None or _pending_oidc_cfg is not None:
                 raise RuntimeError(
-                    "Tasks API requires AuthMiddleware initialization"
+                    "Tasks/OIDC API requires AuthMiddleware initialization"
                 ) from None
             logger.debug("Auth middleware init skipped: %s", exc)
 
@@ -905,8 +914,18 @@ def create_app(
                 headers=_NO_CACHE_HEADERS,
             )
 
-    # Initialize persistent task approval runtime and TaskService last so
-    # earlier route or middleware setup failures cannot leak open SQLite WAL handles.
+    # Initialize persistent task approval runtime, OIDC resolver, and
+    # TaskService last so earlier setup failures cannot leak open SQLite WAL handles.
+    if _pending_oidc_cfg is not None:
+        from openjarvis.server.oidc_auth import build_oidc_user_resolver
+
+        _oidc_resolver = build_oidc_user_resolver(_pending_oidc_cfg)
+        if not _is_valid_api_key(api_key):
+            raise RuntimeError(
+                "OIDC authentication requires a non-empty api_key for authentication"
+            )
+        app.state.approval_user_resolver = _oidc_resolver
+
     _approval_db_path = ""
     if _pending_approval_cfg is not None:
         from openjarvis.tasks.approval_runtime import build_task_approval_runtime
