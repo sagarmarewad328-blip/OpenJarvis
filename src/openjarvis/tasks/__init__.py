@@ -68,6 +68,16 @@ from openjarvis.tasks.preflight import (
     PreflightStatus,
     run_security_preflight,
 )
+from openjarvis.tasks.service import (
+    DEFAULT_MAX_PENDING_PLANS,
+    DEFAULT_PENDING_PLAN_TTL_SECONDS,
+    MAX_PENDING_PLANS_LIMIT,
+    MAX_PENDING_PLAN_TTL_SECONDS,
+    TaskOutcome,
+    TaskService,
+    TaskServiceError,
+    TaskServiceResult,
+)
 from openjarvis.tasks.store import (
     DEFAULT_TASKS_DB_FILENAME,
     SQLiteTaskStore,
@@ -148,4 +158,12 @@ __all__ = [
     "SQLiteTaskStore",
     "TASKS_SCHEMA_VERSION",
     "TaskStoreError",
+    "DEFAULT_MAX_PENDING_PLANS",
+    "DEFAULT_PENDING_PLAN_TTL_SECONDS",
+    "MAX_PENDING_PLANS_LIMIT",
+    "MAX_PENDING_PLAN_TTL_SECONDS",
+    "TaskOutcome",
+    "TaskService",
+    "TaskServiceError",
+    "TaskServiceResult",
 ]

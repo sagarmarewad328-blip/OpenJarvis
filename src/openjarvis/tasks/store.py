@@ -877,7 +877,9 @@ class SQLiteTaskStore:
         if self._closed:
             raise TaskStoreError("task_store_closed", "Task store is closed")
 
-    def _load_snapshot_locked(self, task_id: str) -> Optional[TaskSnapshot]:
+    def _load_state_locked(
+        self, task_id: str
+    ) -> Optional[tuple[TaskSnapshot, int, str]]:
         trow = self._conn.execute(
             """
             SELECT task_id, plan_id, plan_digest, user_request, status, version,
@@ -898,7 +900,14 @@ class SQLiteTaskStore:
             """,
             (task_id,),
         ).fetchall()
-        return _row_to_snapshot(trow, srows)
+        snapshot = _row_to_snapshot(trow, srows)
+        version = _validate_db_version(trow[5])
+        plan_digest = _validate_db_digest(trow[2])
+        return snapshot, version, plan_digest
+
+    def _load_snapshot_locked(self, task_id: str) -> Optional[TaskSnapshot]:
+        state = self._load_state_locked(task_id)
+        return None if state is None else state[0]
 
     def __repr__(self) -> str:
         return (
@@ -1046,6 +1055,31 @@ class SQLiteTaskStore:
                 raise TaskStoreError(
                     "task_store_error",
                     "Failed to create task record",
+                ) from None
+
+    def get_state(
+        self, task_id: str
+    ) -> Optional[tuple[TaskSnapshot, int, str]]:
+        """Atomically return ``(snapshot, version, plan_digest)`` or ``None``."""
+        if not _is_valid_ident(task_id):
+            raise ValueError("task_id must be a valid identifier")
+        with self._db_lock:
+            self._ensure_open_locked()
+            try:
+                self._conn.execute("BEGIN")
+                try:
+                    state = self._load_state_locked(task_id)
+                    self._conn.execute("COMMIT")
+                    return state
+                except BaseException:
+                    self._rollback_quietly()
+                    raise
+            except TaskStoreError:
+                raise
+            except sqlite3.Error:
+                raise TaskStoreError(
+                    "task_store_error",
+                    "Failed to retrieve task state",
                 ) from None
 
     def get_snapshot(self, task_id: str) -> Optional[TaskSnapshot]:
@@ -1258,6 +1292,7 @@ class SQLiteTaskStore:
                             "plan_immutable",
                             "Task plan steps cannot be added or removed",
                         )
+                    step_status_by_id = {step.step_id: step.status for step in steps}
                     for idx, (db_step, step) in enumerate(zip(db_steps, steps)):
                         (
                             db_idx,
@@ -1294,9 +1329,21 @@ class SQLiteTaskStore:
                                 "Task step expected_outcome cannot change after creation",
                             )
                         db_s_status = _parse_db_step_status(db_s_status_raw)
+                        is_resume_dep_reset = (
+                            db_status is TaskStatus.AWAITING_APPROVAL
+                            and task.status is TaskStatus.RUNNING
+                            and db_s_status is StepStatus.AWAITING_APPROVAL
+                            and step.status is StepStatus.PENDING
+                            and any(
+                                step_status_by_id[dep]
+                                not in {StepStatus.SUCCEEDED, StepStatus.SKIPPED}
+                                for dep in step.depends_on
+                            )
+                        )
                         if (
                             step.status is not db_s_status
                             and step.status not in TaskStep._transitions[db_s_status]
+                            and not is_resume_dep_reset
                         ):
                             raise TaskStoreError(
                                 "invalid_transition",
