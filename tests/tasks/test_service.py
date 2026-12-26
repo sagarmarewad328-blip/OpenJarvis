@@ -1676,3 +1676,392 @@ def test_regression_finding6_resumed_transition_checks_actual_dep_status(tmp_pat
             assert snap.status is TaskStatus.VERIFYING
             assert [s.status for s in snap.steps] == [dep_status, StepStatus.SUCCEEDED]
             assert next_ver >= 5
+
+
+# ---------------------------------------------------------------------------
+# Task 3.6.3: Integration Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+def test_hardening_init_validation_startup_recovery_failure_and_repr(tmp_path):
+    store_path = tmp_path / "tasks.db"
+    engine = _StubEngine([])
+
+    with SQLiteTaskStore(store_path) as store:
+        for bad_timeout in (0, -1.0, float("nan"), float("inf"), True, 9999.0):
+            with pytest.raises(ValueError):
+                TaskService(
+                    engine=engine,
+                    model="test-model",
+                    allowed_tools=["think"],
+                    store=store,
+                    capability_policy=_policy(),
+                    rate_limiter=_limiter(),
+                    default_timeout=bad_timeout,  # type: ignore[arg-type]
+                )
+        with pytest.raises(TypeError):
+            TaskService(
+                engine=engine,
+                model="test-model",
+                allowed_tools=["think"],
+                store=store,
+                capability_policy=_policy(),
+                rate_limiter=_limiter(),
+                approval_verifier=object(),  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError):
+            TaskService(
+                engine=engine,
+                model="test-model",
+                allowed_tools=["think"],
+                store=store,
+                capability_policy=_policy(),
+                rate_limiter=_limiter(),
+                step_verifiers=["not-a-mapping"],  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError):
+            TaskService(
+                engine=engine,
+                model="test-model",
+                allowed_tools=["think"],
+                store=store,
+                capability_policy=_policy(),
+                rate_limiter=_limiter(),
+                step_verifiers={"s1": "not-callable"},  # type: ignore[dict-item]
+            )
+        for bad_max_conc in (0, -2, True, 10_000):
+            with pytest.raises(ValueError):
+                TaskService(
+                    engine=engine,
+                    model="test-model",
+                    allowed_tools=["think"],
+                    store=store,
+                    capability_policy=_policy(),
+                    rate_limiter=_limiter(),
+                    max_concurrent_tasks=bad_max_conc,
+                )
+
+    # Startup recovery error with owns_store=True closes the owned store.
+    owned_store = SQLiteTaskStore(tmp_path / "owned_fail.db")
+    owned_store.recover_interrupted = lambda: -1  # type: ignore[method-assign]
+    with pytest.raises(TaskServiceError) as exc_rec:
+        TaskService(
+            engine=engine,
+            model="test-model",
+            allowed_tools=["think"],
+            store=owned_store,
+            capability_policy=_policy(),
+            rate_limiter=_limiter(),
+            owns_store=True,
+        )
+    assert exc_rec.value.code == "startup_recovery_error"
+    assert owned_store._closed is True
+
+    # __repr__ never leaks model/secrets/tools; invalid close timeout rejected.
+    with SQLiteTaskStore(tmp_path / "repr.db") as rep_store:
+        svc = TaskService(
+            engine=engine,
+            model="super-secret-model-name",
+            allowed_tools=["think"],
+            store=rep_store,
+            capability_policy=_policy(),
+            rate_limiter=_limiter(),
+        )
+        text = repr(svc)
+        assert "super-secret-model-name" not in text
+        assert "allowed_tools_count=1" in text
+        assert svc.is_closed is False
+        for bad_close in (-1.0, float("nan"), float("inf"), True):
+            with pytest.raises(ValueError):
+                svc.close(timeout=bad_close)  # type: ignore[arg-type]
+        svc.close()
+        assert svc.is_closed is True
+
+
+def test_hardening_max_concurrent_tasks_and_graceful_shutdown_drain(tmp_path):
+    tasks_db = tmp_path / "tasks.db"
+    plan_entered = threading.Event()
+    allow_plan_finish = threading.Event()
+
+    class _BlockingEngine:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, messages, *, model, temperature=0.7, max_tokens=1024, **kwargs):
+            self.calls += 1
+            plan_entered.set()
+            allow_plan_finish.wait(timeout=5)
+            return {
+                "content": _plan_json(
+                    [{"step_id": "s1", "tool_name": "think", "tool_arguments": {"thought": "ok"}}]
+                ),
+                "usage": {},
+            }
+
+    engine = _BlockingEngine()
+    store = SQLiteTaskStore(tasks_db)
+    svc = TaskService(
+        engine=engine,
+        model="test-model",
+        allowed_tools=["think"],
+        store=store,
+        capability_policy=_policy(),
+        rate_limiter=_limiter(),
+        max_concurrent_tasks=1,
+        owns_store=True,
+    )
+
+    holder: dict[str, Any] = {}
+    t_sub = threading.Thread(
+        target=lambda: holder.setdefault("first", svc.submit_task("First task"))
+    )
+    t_sub.start()
+    assert plan_entered.wait(timeout=5)
+
+    # Exceeding max_concurrent_tasks fails fast with service_busy without calling engine.
+    busy = svc.submit_task("Second concurrent task")
+    assert busy.outcome == "rejected"
+    assert busy.error_code == "service_busy"
+    assert engine.calls == 1
+
+    # Closing during planning waits for the worker to drain and avoids orphan DB tasks.
+    t_close = threading.Thread(target=lambda: svc.close(timeout=5.0))
+    t_close.start()
+    # Give close() a brief moment to flip _closed and wait on the condition.
+    for _ in range(50):
+        if svc.is_closed:
+            break
+        threading.Event().wait(0.01)
+    assert svc.is_closed is True
+    allow_plan_finish.set()
+    t_sub.join(timeout=5)
+    t_close.join(timeout=5)
+
+    assert holder["first"].outcome == "cancelled"
+    assert holder["first"].snapshot is None
+    assert store._closed is True
+
+    # Reopen store to confirm zero orphan tasks were persisted.
+    with SQLiteTaskStore(tasks_db) as verify_store:
+        assert verify_store.count_tasks() == 0
+
+
+def test_hardening_reentrant_close_in_step_verifier_does_not_deadlock(tmp_path):
+    db_path = tmp_path / "tasks.db"
+    engine = _StubEngine(
+        [
+            _plan_json(
+                [{"step_id": "s1", "tool_name": "think", "tool_arguments": {"thought": "ok"}}]
+            )
+        ]
+    )
+    svc_ref: list[TaskService] = []
+
+    def _close_self(_step, _res) -> bool:
+        svc_ref[0].close(timeout=1.0)
+        return True
+
+    with SQLiteTaskStore(db_path) as store:
+        svc = TaskService(
+            engine=engine,
+            model="test-model",
+            allowed_tools=["think"],
+            store=store,
+            capability_policy=_policy(),
+            rate_limiter=_limiter(),
+            step_verifiers={"s1": _close_self},
+        )
+        svc_ref.append(svc)
+        res = svc.submit_task("Close self during verify")
+        assert res.outcome == "completed"
+        assert svc.is_closed is True
+
+
+def test_hardening_external_version_conflict_never_overwrites_state(tmp_path):
+    db_path = tmp_path / "tasks.db"
+    engine = _StubEngine(
+        [
+            _plan_json(
+                [{"step_id": "s1", "tool_name": "think", "tool_arguments": {"thought": "ok"}}]
+            )
+        ]
+    )
+    with SQLiteTaskStore(db_path) as store:
+        def _tamper_external(_step, _res) -> bool:
+            snaps = store.list_snapshots()
+            assert len(snaps) == 1
+            tid = snaps[0].task_id
+            # Advance version and mark FAILED externally while service is verifying.
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "UPDATE tasks SET status = 'failed', error_code = 'external_fail', "
+                "version = version + 1 WHERE task_id = ?",
+                (tid,),
+            )
+            conn.commit()
+            conn.close()
+            return True
+
+        with TaskService(
+            engine=engine,
+            model="test-model",
+            allowed_tools=["think"],
+            store=store,
+            capability_policy=_policy(),
+            rate_limiter=_limiter(),
+            step_verifiers={"s1": _tamper_external},
+        ) as service:
+            res = service.submit_task("External conflict during verify")
+            assert res.outcome == "failed"
+            assert res.error_code == "version_conflict"
+            assert res.snapshot is not None
+            assert res.snapshot.status is TaskStatus.FAILED
+            assert res.snapshot.error_code == "external_fail"
+            assert store.get_snapshot(res.snapshot.task_id).error_code == "external_fail"
+
+
+def test_hardening_post_cache_deleted_task_evicts_cache(tmp_path, monkeypatch):
+    calls: list[str] = []
+    _stub_shell_exec(monkeypatch, calls)
+
+    key = _signing_key(109)
+    tasks_db = tmp_path / "tasks.db"
+    approvals_db = tmp_path / "task_approvals.db"
+    engine = _StubEngine([_shell_plan("echo vanished")])
+
+    with SQLiteTaskStore(tasks_db) as store, SQLiteTaskApprovalStore(approvals_db) as appr_store:
+        verifier = PersistentHMACApprovalVerifier(
+            signing_key=key,
+            trusted_approvers=["owner"],
+            store=appr_store,
+        )
+        orig_get_snapshot = store.get_snapshot
+        snap_calls = {"count": 0}
+
+        def _vanish_on_post_cache(task_id: str):
+            snap_calls["count"] += 1
+            if snap_calls["count"] == 3:
+                return None
+            return orig_get_snapshot(task_id)
+
+        monkeypatch.setattr(store, "get_snapshot", _vanish_on_post_cache)
+        with TaskService(
+            engine=engine,
+            model="test-model",
+            allowed_tools=["shell_exec"],
+            store=store,
+            capability_policy=_policy({"agent-1": {Capability.CODE_EXECUTE}}),
+            rate_limiter=_limiter(),
+            approval_verifier=verifier,
+        ) as service:
+            res = service.submit_task("Deleted post-cache", agent_id="agent-1")
+            assert res.outcome == "rejected"
+            assert res.error_code == "task_not_found"
+            assert service.pending_plan_count == 0
+            assert calls == []
+
+
+def test_hardening_clarification_redacts_secrets_and_deduplicates(tmp_path):
+    db_path = tmp_path / "tasks.db"
+    bearer = "super-secret-bearer-token-999"
+    api_key = "sk-testsecretkey1234567890abcdef"
+    engine = _StubEngine(
+        [
+            json.dumps(
+                {
+                    "kind": "clarification",
+                    "question": f"Please confirm Authorization: Bearer {bearer}",
+                    "missing_information": [
+                        f"api_key={api_key}",
+                        f"api_key={api_key}2",
+                        f"password={bearer}",
+                    ],
+                }
+            )
+        ]
+    )
+    with SQLiteTaskStore(db_path) as store, TaskService(
+        engine=engine,
+        model="test-model",
+        allowed_tools=["think"],
+        store=store,
+        capability_policy=_policy(),
+        rate_limiter=_limiter(),
+    ) as service:
+        res = service.submit_task("Clarify with secret echo")
+        assert res.outcome == "clarification"
+        assert res.clarification is not None
+        dumped = res.model_dump_json()
+        assert bearer not in dumped
+        assert api_key not in dumped
+        assert "[REDACTED" in res.clarification.question
+        assert res.clarification.missing_information == (
+            "api_key=[REDACTED]",
+            "password=[REDACTED]",
+        )
+        assert store.count_tasks() == 0
+
+
+def test_hardening_tampered_task_preserves_approval_nonce_for_clean_task(
+    tmp_path, monkeypatch
+):
+    calls: list[str] = []
+    _stub_shell_exec(monkeypatch, calls)
+
+    key = _signing_key(110)
+    tasks_db = tmp_path / "tasks.db"
+    approvals_db = tmp_path / "task_approvals.db"
+
+    multi_plan = _plan_json(
+        [
+            {
+                "step_id": "prep",
+                "tool_name": "think",
+                "tool_arguments": {"thought": "prep"},
+                "depends_on": [],
+            },
+            {
+                "step_id": "sh",
+                "tool_name": "shell_exec",
+                "tool_arguments": {"command": "echo clean-ok"},
+                "depends_on": ["prep"],
+            },
+        ]
+    )
+    engine = _StubEngine([multi_plan, multi_plan])
+    with SQLiteTaskStore(tasks_db) as store, SQLiteTaskApprovalStore(approvals_db) as appr_store:
+        verifier = PersistentHMACApprovalVerifier(
+            signing_key=key,
+            trusted_approvers=["owner"],
+            store=appr_store,
+        )
+        with TaskService(
+            engine=engine,
+            model="test-model",
+            allowed_tools=["think", "shell_exec"],
+            store=store,
+            capability_policy=_policy({"agent-1": {Capability.CODE_EXECUTE}}),
+            rate_limiter=_limiter(),
+            approval_verifier=verifier,
+        ) as service:
+            tampered = service.submit_task("Clean or tampered", agent_id="agent-1")
+            clean = service.submit_task("Clean or tampered", agent_id="agent-1")
+            assert tampered.plan_digest == clean.plan_digest
+
+            conn = sqlite3.connect(tasks_db)
+            conn.execute(
+                "UPDATE task_steps SET status = 'succeeded' WHERE task_id = ? AND step_id = 'prep'",
+                (tampered.snapshot.task_id,),
+            )
+            conn.commit()
+            conn.close()
+
+            approval = _sign_for(key, plan_digest=clean.plan_digest, agent_id="agent-1")
+            r_bad = service.resume_task(tampered.snapshot.task_id, approval)
+            assert r_bad.outcome == "rejected"
+            assert r_bad.error_code == "plan_mismatch"
+            assert calls == []
+
+            # Same approval nonce was NEVER consumed on the tampered task and works once on clean.
+            r_good = service.resume_task(clean.snapshot.task_id, approval)
+            assert r_good.outcome == "completed"
+            assert calls == ["echo clean-ok"]

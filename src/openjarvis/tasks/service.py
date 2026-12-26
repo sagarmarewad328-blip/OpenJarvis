@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import re
 import threading
 import time
@@ -104,6 +105,10 @@ DEFAULT_PENDING_PLAN_TTL_SECONDS = 900
 MAX_PENDING_PLAN_TTL_SECONDS = MAX_APPROVAL_TTL_SECONDS
 DEFAULT_MAX_PENDING_PLANS = 1_000
 MAX_PENDING_PLANS_LIMIT = 10_000
+DEFAULT_MAX_CONCURRENT_TASKS = 64
+MAX_CONCURRENT_TASKS_LIMIT = 1_024
+MAX_TASK_TIMEOUT_SECONDS = 3_600.0
+DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 
 TaskOutcome = Literal[
     "completed",
@@ -878,11 +883,14 @@ class TaskService:
         max_planner_tokens: int = _DEFAULT_MAX_PLANNER_TOKENS,
         pending_plan_ttl_seconds: int = DEFAULT_PENDING_PLAN_TTL_SECONDS,
         max_pending_plans: int = DEFAULT_MAX_PENDING_PLANS,
+        max_concurrent_tasks: int = DEFAULT_MAX_CONCURRENT_TASKS,
         owns_store: bool = False,
     ) -> None:
         from openjarvis.security.capabilities import CapabilityPolicy
         from openjarvis.security.rate_limiter import RateLimiter
 
+        if type(owns_store) is not bool:
+            raise TypeError("owns_store must be a boolean")
         if engine is None or not callable(getattr(engine, "generate", None)):
             raise TypeError("TaskService requires an engine with callable generate()")
         if type(model) is not str or not model.strip():
@@ -910,7 +918,30 @@ class TaskService:
             raise ValueError("TaskService requires deny-by-default capabilities")
         if not isinstance(rate_limiter, RateLimiter):
             raise TypeError("TaskService requires a RateLimiter")
-        if type(max_planner_tokens) is not int or max_planner_tokens <= 0:
+        if approval_verifier is not None and not isinstance(
+            approval_verifier, ApprovalVerifier
+        ):
+            raise TypeError("approval_verifier must implement ApprovalVerifier")
+        clean_verifiers: Optional[dict[str, StepEvidenceVerifier]] = None
+        if step_verifiers is not None:
+            if not isinstance(step_verifiers, Mapping):
+                raise TypeError("step_verifiers must be a mapping of step_id to callable")
+            clean_verifiers = {}
+            for step_id, verifier_fn in step_verifiers.items():
+                if not _is_valid_ident(step_id):
+                    raise ValueError("step_verifiers keys must be valid step identifiers")
+                if not callable(verifier_fn):
+                    raise TypeError(f"step_verifiers[{step_id!r}] must be callable")
+                clean_verifiers[step_id] = verifier_fn
+        if (
+            type(default_timeout) not in (int, float)
+            or not math.isfinite(default_timeout)
+            or not (0.0 < float(default_timeout) <= MAX_TASK_TIMEOUT_SECONDS)
+        ):
+            raise ValueError(
+                f"default_timeout must be a finite number in (0, {MAX_TASK_TIMEOUT_SECONDS}]"
+            )
+        if not _is_strict_int(max_planner_tokens) or max_planner_tokens <= 0:
             raise ValueError("max_planner_tokens must be a positive integer")
         if not _is_strict_int(pending_plan_ttl_seconds) or not (
             1 <= pending_plan_ttl_seconds <= MAX_PENDING_PLAN_TTL_SECONDS
@@ -924,8 +955,12 @@ class TaskService:
             raise ValueError(
                 f"max_pending_plans must be an integer in 1..{MAX_PENDING_PLANS_LIMIT}"
             )
-        if type(owns_store) is not bool:
-            raise TypeError("owns_store must be a boolean")
+        if not _is_strict_int(max_concurrent_tasks) or not (
+            1 <= max_concurrent_tasks <= MAX_CONCURRENT_TASKS_LIMIT
+        ):
+            raise ValueError(
+                f"max_concurrent_tasks must be an integer in 1..{MAX_CONCURRENT_TASKS_LIMIT}"
+            )
 
         self._engine = engine
         self._model = model
@@ -936,17 +971,19 @@ class TaskService:
         self._rate_limiter = rate_limiter
         self._boundary_guard = boundary_guard
         self._approval_verifier = approval_verifier
-        self._step_verifiers = dict(step_verifiers) if step_verifiers is not None else None
+        self._step_verifiers = clean_verifiers
         self._bus = bus
         self._memory_backend = memory_backend
         self._channel_backend = channel_backend
         self._app_config = app_config
-        self._default_timeout = default_timeout
+        self._default_timeout = float(default_timeout)
         self._max_planner_tokens = max_planner_tokens
         self._pending_plan_ttl_seconds = pending_plan_ttl_seconds
         self._max_pending_plans = max_pending_plans
+        self._max_concurrent_tasks = max_concurrent_tasks
 
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._closed = False
         self._clock: Callable[[], datetime] = _utc_now
         self._monotonic: Callable[[], float] = time.monotonic
@@ -954,9 +991,65 @@ class TaskService:
         self._pending_plans: OrderedDict[str, _PendingPlanEntry] = OrderedDict()
         self._resuming_task_ids: set[str] = set()
         self._cancelled_during_resume: set[str] = set()
+        self._in_flight_count = 0
+        self._in_flight_threads: dict[int, int] = {}
 
-        # Fail closed on startup: mark any previously interrupted active tasks FAILED.
-        self._recovered_on_startup = self._store.recover_interrupted()
+        # Fail closed on startup: recover interrupted active tasks before accepting any work.
+        try:
+            recovered = self._store.recover_interrupted()
+            if not _is_strict_int(recovered) or recovered < 0:
+                raise TaskServiceError(
+                    "startup_recovery_error",
+                    "Startup recovery returned an invalid count",
+                )
+        except BaseException:
+            self._closed = True
+            if self._owns_store:
+                self._store.close()
+            raise
+        self._recovered_on_startup = recovered
+
+    def __repr__(self) -> str:
+        with self._lock:
+            return (
+                f"{type(self).__name__}("
+                f"allowed_tools_count={len(self._allowed_tools)}, "
+                f"pending_plans={len(self._pending_plans)}, "
+                f"in_flight={self._in_flight_count}, "
+                f"closed={self._closed})"
+            )
+
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def _enter_in_flight(self) -> Optional[TaskServiceResult]:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._closed:
+                raise TaskServiceError("service_closed", "TaskService is closed")
+            if self._in_flight_count >= self._max_concurrent_tasks:
+                return TaskServiceResult(
+                    outcome="rejected",
+                    error_code="service_busy",
+                    error_message="Maximum concurrent task limit reached",
+                )
+            self._in_flight_count += 1
+            self._in_flight_threads[tid] = self._in_flight_threads.get(tid, 0) + 1
+        return None
+
+    def _exit_in_flight(self) -> None:
+        tid = threading.get_ident()
+        with self._cond:
+            self._in_flight_count -= 1
+            remaining = self._in_flight_threads.get(tid, 0) - 1
+            if remaining <= 0:
+                self._in_flight_threads.pop(tid, None)
+            else:
+                self._in_flight_threads[tid] = remaining
+            if self._in_flight_count == 0 or self._closed:
+                self._cond.notify_all()
 
     def _now_utc(self) -> datetime:
         """Return trusted UTC time; internal ``_clock`` can never roll back real time."""
@@ -1059,11 +1152,6 @@ class TaskService:
             error_message=blocked_snap.error_message,
         )
 
-    def _ensure_open(self) -> None:
-        with self._lock:
-            if self._closed:
-                raise TaskServiceError("service_closed", "TaskService is closed")
-
     def _resolve_catalog(self) -> ToolCatalog:
         ensure_registries_populated()
         resolved = resolve_agent_tools(
@@ -1145,7 +1233,27 @@ class TaskService:
         Never retries execution automatically. Returns only sanitized
         :class:`TaskSnapshot` metadata (never ``tool_arguments``).
         """
-        self._ensure_open()
+        busy = self._enter_in_flight()
+        if busy is not None:
+            return busy
+        try:
+            return self._submit_task_in_flight(
+                user_request,
+                agent_id=agent_id,
+                approval_record=approval_record,
+                cancel_event=cancel_event,
+            )
+        finally:
+            self._exit_in_flight()
+
+    def _submit_task_in_flight(
+        self,
+        user_request: str,
+        *,
+        agent_id: Optional[str] = None,
+        approval_record: Optional[ApprovalRecord] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> TaskServiceResult:
 
         try:
             request = PlannerRequest(user_request=user_request)
@@ -1206,9 +1314,24 @@ class TaskService:
 
         if planner_result.is_clarification:
             assert isinstance(planner_result.outcome, ClarificationRequired)
+            raw_clar = planner_result.outcome
+            safe_q = _sanitize_text(raw_clar.question, limit=2_048)
+            if not safe_q.strip():
+                safe_q = "[REDACTED]"
+            safe_missing: list[str] = []
+            seen_missing: set[str] = set()
+            for item in raw_clar.missing_information:
+                cleaned = _sanitize_text(item, limit=512).strip()
+                if cleaned and cleaned not in seen_missing:
+                    seen_missing.add(cleaned)
+                    safe_missing.append(cleaned)
             return TaskServiceResult(
                 outcome="clarification",
-                clarification=planner_result.outcome,
+                clarification=ClarificationRequired(
+                    kind="clarification",
+                    question=safe_q,
+                    missing_information=tuple(safe_missing),
+                ),
             )
 
         envelope = planner_result.outcome
@@ -1273,6 +1396,14 @@ class TaskService:
                 outcome="rejected",
                 error_code="invalid_plan",
                 error_message="Validated plan could not be converted into a task",
+            )
+
+        if (
+            self.is_closed
+            or (cancel_event is not None and cancel_event.is_set())
+        ):
+            return TaskServiceResult(
+                outcome="cancelled",
             )
 
         mirror = _clone_queued_mirror(task)
@@ -1378,8 +1509,10 @@ class TaskService:
                     cancelled = self._store.cancel_task(
                         task.task_id, expected_version=version
                     )
-                except TaskStoreError:
-                    cancelled = None
+                except TaskStoreError as exc:
+                    return self._handle_store_conflict(
+                        task.task_id, exc, plan_digest=plan_digest
+                    )
                 return TaskServiceResult(
                     outcome="cancelled",
                     snapshot=cancelled or snapshot,
@@ -1509,35 +1642,40 @@ class TaskService:
                 return self._handle_store_conflict(
                     task.task_id, exc, plan_digest=plan_digest
                 )
+            if post_cache_snap is None:
+                with self._lock:
+                    self._pending_plans.pop(task.task_id, None)
+                return TaskServiceResult(
+                    outcome="rejected",
+                    plan_digest=plan_digest,
+                    error_code="task_not_found",
+                    error_message="Task does not exist in store",
+                )
             if (
                 not cached
                 or cancel_event.is_set()
-                or (
-                    post_cache_snap is not None
-                    and post_cache_snap.status is TaskStatus.CANCELLED
-                )
+                or post_cache_snap.status is TaskStatus.CANCELLED
             ):
                 with self._lock:
                     self._pending_plans.pop(task.task_id, None)
-                if cancel_event.is_set() and (
-                    post_cache_snap is None
-                    or post_cache_snap.status is not TaskStatus.CANCELLED
+                if (
+                    cancel_event.is_set()
+                    and post_cache_snap.status is not TaskStatus.CANCELLED
                 ):
                     try:
                         cancelled_snap = self._store.cancel_task(
                             task.task_id, expected_version=version
                         )
-                    except TaskStoreError:
-                        cancelled_snap = None
+                    except TaskStoreError as exc:
+                        return self._handle_store_conflict(
+                            task.task_id, exc, plan_digest=plan_digest
+                        )
                     return TaskServiceResult(
                         outcome="cancelled",
-                        snapshot=cancelled_snap or post_cache_snap or snapshot,
+                        snapshot=cancelled_snap or post_cache_snap,
                         plan_digest=plan_digest,
                     )
-                if (
-                    post_cache_snap is not None
-                    and post_cache_snap.status is TaskStatus.CANCELLED
-                ):
+                if post_cache_snap.status is TaskStatus.CANCELLED:
                     return TaskServiceResult(
                         outcome="cancelled",
                         snapshot=post_cache_snap,
@@ -1649,7 +1787,27 @@ class TaskService:
         caller-supplied clock, and never retries automatically once execution
         begins.
         """
-        self._ensure_open()
+        busy = self._enter_in_flight()
+        if busy is not None:
+            return busy
+        try:
+            return self._resume_task_in_flight(
+                task_id,
+                approval_record,
+                agent_id=agent_id,
+                cancel_event=cancel_event,
+            )
+        finally:
+            self._exit_in_flight()
+
+    def _resume_task_in_flight(
+        self,
+        task_id: str,
+        approval_record: ApprovalRecord,
+        *,
+        agent_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> TaskServiceResult:
 
         if not _is_valid_ident(task_id):
             return TaskServiceResult(
@@ -2222,8 +2380,15 @@ class TaskService:
     ) -> list[TaskSnapshot]:
         return self._store.list_snapshots(status=status, limit=limit)
 
-    def close(self) -> None:
-        with self._lock:
+    def close(self, *, timeout: float = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS) -> None:
+        if (
+            type(timeout) not in (int, float)
+            or not math.isfinite(timeout)
+            or timeout < 0.0
+        ):
+            raise ValueError("close timeout must be a finite non-negative number")
+        self_tid = threading.get_ident()
+        with self._cond:
             if self._closed:
                 return
             self._closed = True
@@ -2233,6 +2398,19 @@ class TaskService:
         for executor, cancel_event in active:
             cancel_event.set()
             executor.cancel()
+        deadline = time.monotonic() + float(timeout)
+        with self._cond:
+            while True:
+                other_in_flight = self._in_flight_count - self._in_flight_threads.get(
+                    self_tid, 0
+                )
+                if other_in_flight <= 0:
+                    self._cancelled_during_resume.clear()
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=remaining)
         if self._owns_store:
             self._store.close()
 
@@ -2244,10 +2422,14 @@ class TaskService:
 
 
 __all__ = [
+    "DEFAULT_MAX_CONCURRENT_TASKS",
     "DEFAULT_MAX_PENDING_PLANS",
     "DEFAULT_PENDING_PLAN_TTL_SECONDS",
+    "DEFAULT_SHUTDOWN_TIMEOUT_SECONDS",
+    "MAX_CONCURRENT_TASKS_LIMIT",
     "MAX_PENDING_PLANS_LIMIT",
     "MAX_PENDING_PLAN_TTL_SECONDS",
+    "MAX_TASK_TIMEOUT_SECONDS",
     "TaskOutcome",
     "TaskService",
     "TaskServiceError",
